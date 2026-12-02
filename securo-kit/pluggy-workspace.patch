@@ -1,0 +1,2242 @@
+From 1f6a90030e68b70fd8046a55a90e0b0a2d602bbc Mon Sep 17 00:00:00 2001
+From: Edgard <edgardbsc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 02:56:34 -0300
+Subject: [PATCH 1/2] feat: Pluggy credentials per workspace (#829)
+
+Each workspace owner can store the workspace's own Pluggy Client ID and
+Client Secret in workspace settings, so members of one instance use their
+own Pluggy project and connection limit instead of the instance one.
+
+- New table workspace_provider_credentials (migration 142); the secret is
+  validated with Pluggy, encrypted with the existing Fernet key and never
+  returned. One active profile per workspace.
+- bank_connections.provider_credential_id pins the profile a connection was
+  created with: rotating the workspace credentials never moves an existing
+  connection, and a missing/unreadable pinned profile fails instead of
+  falling back to another account.
+- Connections without a pinned profile keep the instance credentials, unless
+  PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS=true.
+- Connect token, OAuth/widget callback, reauth, sync, holdings and trades
+  resolve the workspace-scoped settings; GET /connections/providers reports
+  Pluggy availability for the caller's workspace.
+- Pluggy API keys are cached per credential pair.
+- Credentials are excluded from backups.
+- Owner-only GET/PUT/DELETE /api/workspaces/{id}/integrations/pluggy and a
+  workspace settings card, translated keys in every locale.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MhXfvKnQFy1Byz5YWq1JLG
+---
+ .../142_workspace_provider_credentials.py     |  91 ++++++
+ backend/app/api/connections.py                |  45 ++-
+ backend/app/api/workspace_integrations.py     |  88 ++++++
+ backend/app/core/config.py                    |   5 +
+ backend/app/main.py                           |   2 +
+ backend/app/models/__init__.py                |   2 +
+ backend/app/models/bank_connection.py         |   8 +
+ .../models/workspace_provider_credential.py   |  51 ++++
+ backend/app/providers/pluggy.py               |   7 +
+ backend/app/services/backup_service.py        |   1 +
+ backend/app/services/connection_service.py    |  48 ++-
+ .../workspace_provider_credentials.py         | 252 ++++++++++++++++
+ backend/tests/api_contract/baseline.json      |  22 +-
+ .../test_workspace_provider_credentials.py    | 273 ++++++++++++++++++
+ .../tests/test_write_permission_coverage.py   |   2 +
+ docker-compose.prod.yml                       |   1 +
+ docker-compose.yml                            |   1 +
+ .../components/workspace-pluggy-section.tsx   | 198 +++++++++++++
+ frontend/src/locales/cs.json                  |  23 ++
+ frontend/src/locales/de.json                  |  23 ++
+ frontend/src/locales/el.json                  |  23 ++
+ frontend/src/locales/en.json                  |  23 ++
+ frontend/src/locales/es.json                  |  23 ++
+ frontend/src/locales/fr.json                  |  23 ++
+ frontend/src/locales/he.json                  |  23 ++
+ frontend/src/locales/hi.json                  |  23 ++
+ frontend/src/locales/hu.json                  |  23 ++
+ frontend/src/locales/it.json                  |  23 ++
+ frontend/src/locales/ja.json                  |  23 ++
+ frontend/src/locales/nl.json                  |  23 ++
+ frontend/src/locales/pl.json                  |  23 ++
+ frontend/src/locales/pt-BR.json               |  23 ++
+ frontend/src/locales/pt-PT.json               |  23 ++
+ frontend/src/locales/ru.json                  |  23 ++
+ frontend/src/locales/sk.json                  |  23 ++
+ frontend/src/locales/uk.json                  |  23 ++
+ frontend/src/locales/zh-CN.json               |  23 ++
+ frontend/src/pages/workspace-settings.tsx     |   3 +
+ 38 files changed, 1521 insertions(+), 16 deletions(-)
+ create mode 100644 backend/alembic/versions/142_workspace_provider_credentials.py
+ create mode 100644 backend/app/api/workspace_integrations.py
+ create mode 100644 backend/app/models/workspace_provider_credential.py
+ create mode 100644 backend/app/services/workspace_provider_credentials.py
+ create mode 100644 backend/tests/test_workspace_provider_credentials.py
+ create mode 100644 frontend/src/components/workspace-pluggy-section.tsx
+
+diff --git a/backend/alembic/versions/142_workspace_provider_credentials.py b/backend/alembic/versions/142_workspace_provider_credentials.py
+new file mode 100644
+index 0000000..25411c0
+--- /dev/null
++++ b/backend/alembic/versions/142_workspace_provider_credentials.py
+@@ -0,0 +1,91 @@
++"""workspace-scoped provider credentials (Pluggy per workspace)
++
++A workspace may store its own Pluggy Client ID/Secret; each bank connection
++pins the profile that created it. Null keeps a connection on the instance
++credentials (#829).
++
++Revision ID: 142
++Revises: 141
++"""
++
++from typing import Sequence, Union
++
++import sqlalchemy as sa
++from alembic import op
++from sqlalchemy.dialects import postgresql
++
++revision: str = "142"
++down_revision: Union[str, None] = "141"
++branch_labels: Union[str, Sequence[str], None] = None
++depends_on: Union[str, Sequence[str], None] = None
++
++
++def upgrade() -> None:
++    op.create_table(
++        "workspace_provider_credentials",
++        sa.Column("id", postgresql.UUID(as_uuid=True), primary_key=True),
++        sa.Column("workspace_id", postgresql.UUID(as_uuid=True), nullable=False),
++        sa.Column("provider", sa.String(length=50), nullable=False),
++        sa.Column("client_id", sa.String(length=255), nullable=False),
++        sa.Column("client_secret_encrypted", sa.Text(), nullable=False),
++        sa.Column("is_active", sa.Boolean(), nullable=False, server_default=sa.true()),
++        sa.Column("created_by_user_id", postgresql.UUID(as_uuid=True), nullable=True),
++        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False),
++        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False),
++        sa.ForeignKeyConstraint(["workspace_id"], ["workspaces.id"], ondelete="CASCADE"),
++        sa.ForeignKeyConstraint(["created_by_user_id"], ["users.id"], ondelete="SET NULL"),
++    )
++    op.create_index(
++        "ix_workspace_provider_credentials_workspace_id",
++        "workspace_provider_credentials",
++        ["workspace_id"],
++    )
++    op.create_index(
++        "ix_workspace_provider_credentials_provider",
++        "workspace_provider_credentials",
++        ["provider"],
++    )
++    # One active profile per workspace and provider.
++    op.create_index(
++        "uq_workspace_provider_credentials_active",
++        "workspace_provider_credentials",
++        ["workspace_id", "provider"],
++        unique=True,
++        postgresql_where=sa.text("is_active"),
++    )
++    op.add_column(
++        "bank_connections",
++        sa.Column("provider_credential_id", postgresql.UUID(as_uuid=True), nullable=True),
++    )
++    op.create_index(
++        "ix_bank_connections_provider_credential_id",
++        "bank_connections",
++        ["provider_credential_id"],
++    )
++    op.create_foreign_key(
++        "fk_bank_connections_provider_credential_id",
++        "bank_connections",
++        "workspace_provider_credentials",
++        ["provider_credential_id"],
++        ["id"],
++        ondelete="RESTRICT",
++    )
++
++
++def downgrade() -> None:
++    op.drop_constraint(
++        "fk_bank_connections_provider_credential_id", "bank_connections", type_="foreignkey"
++    )
++    op.drop_index("ix_bank_connections_provider_credential_id", table_name="bank_connections")
++    op.drop_column("bank_connections", "provider_credential_id")
++    op.drop_index(
++        "uq_workspace_provider_credentials_active", table_name="workspace_provider_credentials"
++    )
++    op.drop_index(
++        "ix_workspace_provider_credentials_provider", table_name="workspace_provider_credentials"
++    )
++    op.drop_index(
++        "ix_workspace_provider_credentials_workspace_id",
++        table_name="workspace_provider_credentials",
++    )
++    op.drop_table("workspace_provider_credentials")
+diff --git a/backend/app/api/connections.py b/backend/app/api/connections.py
+index f826484..1092a0b 100644
+--- a/backend/app/api/connections.py
++++ b/backend/app/api/connections.py
+@@ -1,8 +1,10 @@
+ import uuid
++from typing import Optional
+ 
+ from fastapi import APIRouter, Depends, HTTPException, Request, status
+ from sqlalchemy.ext.asyncio import AsyncSession
+ 
++from app.core.auth import _session_user
+ from app.core.database import get_async_session
+ from app.core.feature_flags import feature_flag
+ from app.core.workspace_context import (
+@@ -10,6 +12,7 @@ from app.core.workspace_context import (
+     current_workspace,
+     current_writable_workspace,
+ )
++from app.models.user import User
+ from app.plugins import connections as plugin_connections
+ from app.plugins import runner as plugin_runner
+ from app.plugins.provider import is_plugin_provider
+@@ -40,12 +43,45 @@ router = APIRouter(prefix="/api/connections", tags=["connections"])
+ 
+ @router.get("/providers")
+ async def get_available_providers(
++    request: Request,
++    user: Optional[User] = Depends(_session_user),
+     session: AsyncSession = Depends(get_async_session),
+ ):
+-    """List all known open finance providers with configuration status."""
++    """List all known open finance providers with configuration status.
++
++    Pluggy reports whether *this workspace* can connect: its own credentials,
++    or the instance ones when workspaces may fall back to them.
++    """
++    from app.services import workspace_provider_credentials as workspace_credentials
+     from app.services.provider_settings import resolve_settings
+ 
+-    return {"providers": all_known_providers(await resolve_settings(session))}
++    providers = all_known_providers(await resolve_settings(session))
++    workspace_id = (
++        await _optional_workspace_id(request, user, session) if user is not None else None
++    )
++    if workspace_id is not None:
++        pluggy_ready = await workspace_credentials.workspace_pluggy_configured(
++            session, workspace_id
++        )
++        for item in providers:
++            if item["name"] == "pluggy":
++                item["configured"] = pluggy_ready
++    return {"providers": providers}
++
++
++async def _optional_workspace_id(request: Request, user: User, session: AsyncSession):
++    """The workspace this request names (or the user's default), if any.
++
++    The provider list stays readable for users without a workspace (an
++    instance administrator, say); they simply get the instance status.
++    """
++    from app.core.workspace_context import resolve_workspace
++
++    try:
++        ctx = await resolve_workspace(request.headers.get("X-Workspace-Id"), user, session)
++    except HTTPException:
++        return None
++    return ctx.workspace.id
+ 
+ 
+ @router.post("/connect-token", response_model=ConnectTokenResponse)
+@@ -57,7 +93,7 @@ async def create_connect_token(
+     """Create a connect token for widget-based bank connection flows."""
+     try:
+         token_data = await connection_service.create_connect_token(
+-            data.provider, ctx.user_id, session=session
++            data.provider, ctx.user_id, session=session, workspace_id=ctx.workspace.id
+         )
+         return ConnectTokenResponse(**token_data)
+     except ValueError as e:
+@@ -290,7 +326,8 @@ async def get_reconnect_token(
+ 
+     try:
+         token_data = await connection_service.create_connect_token(
+-            connection.provider, ctx.user_id, item_id=item_id, session=session
++            connection.provider, ctx.user_id, item_id=item_id, session=session,
++            workspace_id=ctx.workspace.id, connection=connection,
+         )
+         return ReconnectTokenResponse(**token_data)
+     except Exception as e:
+diff --git a/backend/app/api/workspace_integrations.py b/backend/app/api/workspace_integrations.py
+new file mode 100644
+index 0000000..c79448a
+--- /dev/null
++++ b/backend/app/api/workspace_integrations.py
+@@ -0,0 +1,88 @@
++"""Per-workspace bank provider credentials (Pluggy) — #829.
++
++Owners manage them; any member may read the status (never the secret).
++"""
++import uuid
++from datetime import datetime
++from typing import Optional
++
++from fastapi import APIRouter, Depends, HTTPException, status
++from pydantic import BaseModel, Field
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.core.auth import current_active_user
++from app.core.database import get_async_session
++from app.models.user import User
++from app.services import workspace_service, workspace_status_service
++from app.services import workspace_provider_credentials as workspace_credentials
++
++router = APIRouter(prefix="/api/workspaces", tags=["workspaces"])
++
++
++class PluggyCredentialStatus(BaseModel):
++    provider: str
++    configured: bool
++    source: str  # "workspace" | "instance" | "none" | "unreadable"
++    client_id_hint: Optional[str] = None
++    updated_at: Optional[datetime] = None
++    instance_available: bool
++    require_workspace_credentials: bool
++    instance_connection_count: int
++    can_store_secrets: bool
++
++
++class PluggyCredentialUpdate(BaseModel):
++    client_id: str = Field(min_length=1, max_length=255)
++    client_secret: str = Field(min_length=1, max_length=1000)
++
++
++@router.get(
++    "/{workspace_id}/integrations/pluggy", response_model=PluggyCredentialStatus
++)
++async def get_pluggy_credentials(
++    workspace_id: uuid.UUID,
++    session: AsyncSession = Depends(get_async_session),
++    user: User = Depends(current_active_user),
++):
++    await workspace_service.require_membership(session, workspace_id, user.id)
++    return await workspace_credentials.pluggy_status(session, workspace_id)
++
++
++@router.put(
++    "/{workspace_id}/integrations/pluggy", response_model=PluggyCredentialStatus
++)
++async def set_pluggy_credentials(
++    workspace_id: uuid.UUID,
++    body: PluggyCredentialUpdate,
++    session: AsyncSession = Depends(get_async_session),
++    user: User = Depends(current_active_user),
++):
++    await workspace_service.require_membership(session, workspace_id, user.id, min_role="owner")
++    await workspace_status_service.require_not_suspended(session, workspace_id, lock=True)
++    try:
++        await workspace_credentials.save_pluggy_credential(
++            session, workspace_id, user.id, body.client_id, body.client_secret
++        )
++    except ValueError as exc:  # includes InvalidProviderCredentials
++        await session.rollback()
++        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
++    await session.commit()
++    return await workspace_credentials.pluggy_status(session, workspace_id)
++
++
++@router.delete(
++    "/{workspace_id}/integrations/pluggy", response_model=PluggyCredentialStatus
++)
++async def remove_pluggy_credentials(
++    workspace_id: uuid.UUID,
++    session: AsyncSession = Depends(get_async_session),
++    user: User = Depends(current_active_user),
++):
++    """Stop using the workspace credentials for new connections.
++
++    Connections created with them keep working with them.
++    """
++    await workspace_service.require_membership(session, workspace_id, user.id, min_role="owner")
++    await workspace_credentials.deactivate_pluggy_credential(session, workspace_id)
++    await session.commit()
++    return await workspace_credentials.pluggy_status(session, workspace_id)
+diff --git a/backend/app/core/config.py b/backend/app/core/config.py
+index 8007208..eca39d9 100644
+--- a/backend/app/core/config.py
++++ b/backend/app/core/config.py
+@@ -109,6 +109,11 @@ class Settings(BaseSettings):
+     # Set explicitly only when the URL registered in the provider dashboard
+     # differs from where the app is served.
+     pluggy_oauth_redirect_uri: str = ""
++    # Each workspace may store its own Pluggy Client ID/Secret (workspace
++    # settings). True stops workspaces without their own credentials from
++    # falling back to the instance ones, so no member uses another member's
++    # Pluggy project or connection limit by accident.
++    pluggy_require_workspace_credentials: bool = False
+     # Gates the BrasilAPI outbound lookup in _lookup_bank_info (pluggy.py).
+     # Off by default: no third-party call happens until a deploy opts in.
+     brasilapi_institution_lookup_enabled: bool = False
+diff --git a/backend/app/main.py b/backend/app/main.py
+index a8616db..76182d7 100644
+--- a/backend/app/main.py
++++ b/backend/app/main.py
+@@ -56,6 +56,7 @@ from app.api.transactions import router as transactions_router
+ from app.api.two_factor import router as two_factor_router
+ from app.api.user_lookup import router as user_lookup_router
+ from app.api.workspaces import router as workspaces_router
++from app.api.workspace_integrations import router as workspace_integrations_router
+ from app.api.access_log import router as access_log_router
+ from app.api.account_email import router as account_email_router
+ from app.api.users_me import router as users_me_router
+@@ -313,6 +314,7 @@ app.include_router(quotas_router)
+ app.include_router(products_router)
+ app.include_router(settings_router)
+ app.include_router(workspaces_router)
++app.include_router(workspace_integrations_router)
+ app.include_router(access_tokens_router)
+ app.include_router(plugins_router)
+ app.include_router(ui_layouts_router)
+diff --git a/backend/app/models/__init__.py b/backend/app/models/__init__.py
+index c94ee5f..db04824 100644
+--- a/backend/app/models/__init__.py
++++ b/backend/app/models/__init__.py
+@@ -7,6 +7,7 @@ from app.models.workspace import Workspace, WorkspaceMember, WorkspaceTaxId
+ from app.models.category import Category
+ from app.models.category_group import CategoryGroup
+ from app.models.bank_connection import BankConnection
++from app.models.workspace_provider_credential import WorkspaceProviderCredential
+ from app.models.institution import Institution
+ from app.models.account import Account
+ from app.models.account_card import AccountCard
+@@ -79,6 +80,7 @@ __all__ = [
+     "Category",
+     "CategoryGroup",
+     "BankConnection",
++    "WorkspaceProviderCredential",
+     "Institution",
+     "Account",
+     "AccountCard",
+diff --git a/backend/app/models/bank_connection.py b/backend/app/models/bank_connection.py
+index 2769359..1c3b8d0 100644
+--- a/backend/app/models/bank_connection.py
++++ b/backend/app/models/bank_connection.py
+@@ -23,6 +23,14 @@ class BankConnection(Base):
+         UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
+     )
+     provider: Mapped[str] = mapped_column(String(128))  # "pluggy", "belvo", "plugin:<plugin id>", etc.
++    # Workspace credential profile that created this connection (Pluggy per
++    # workspace). Null keeps it on the instance credentials.
++    provider_credential_id: Mapped[Optional[uuid.UUID]] = mapped_column(
++        UUID(as_uuid=True),
++        ForeignKey("workspace_provider_credentials.id", ondelete="RESTRICT"),
++        nullable=True,
++        index=True,
++    )
+     external_id: Mapped[str] = mapped_column(String(255))  # Provider's item ID
+     institution_name: Mapped[str] = mapped_column(String(255))
+     display_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+diff --git a/backend/app/models/workspace_provider_credential.py b/backend/app/models/workspace_provider_credential.py
+new file mode 100644
+index 0000000..744c905
+--- /dev/null
++++ b/backend/app/models/workspace_provider_credential.py
+@@ -0,0 +1,51 @@
++import uuid
++from datetime import datetime, timezone
++
++from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, Text, text
++from sqlalchemy.dialects.postgresql import UUID
++from sqlalchemy.orm import Mapped, mapped_column
++
++from app.core.database import Base
++
++
++class WorkspaceProviderCredential(Base):
++    """A provider credential (today: a Pluggy Client ID/Secret) owned by one workspace.
++
++    Replaced profiles are kept, inactive, because each bank connection pins the
++    profile that created it: changing the workspace's credentials never moves
++    an existing connection to another Pluggy project.
++    """
++
++    __tablename__ = "workspace_provider_credentials"
++    __table_args__ = (
++        # One active profile per workspace and provider.
++        Index(
++            "uq_workspace_provider_credentials_active",
++            "workspace_id",
++            "provider",
++            unique=True,
++            postgresql_where=text("is_active"),
++            sqlite_where=text("is_active"),
++        ),
++    )
++
++    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
++    workspace_id: Mapped[uuid.UUID] = mapped_column(
++        UUID(as_uuid=True), ForeignKey("workspaces.id", ondelete="CASCADE"), index=True
++    )
++    provider: Mapped[str] = mapped_column(String(50), index=True)
++    client_id: Mapped[str] = mapped_column(String(255))
++    # Fernet ciphertext (app.agents.services.crypto); never returned by the API.
++    client_secret_encrypted: Mapped[str] = mapped_column(Text)
++    is_active: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
++    created_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
++        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
++    )
++    created_at: Mapped[datetime] = mapped_column(
++        DateTime(timezone=True), default=lambda: datetime.now(timezone.utc)
++    )
++    updated_at: Mapped[datetime] = mapped_column(
++        DateTime(timezone=True),
++        default=lambda: datetime.now(timezone.utc),
++        onupdate=lambda: datetime.now(timezone.utc),
++    )
+diff --git a/backend/app/providers/pluggy.py b/backend/app/providers/pluggy.py
+index 1f789c2..b48c758 100644
+--- a/backend/app/providers/pluggy.py
++++ b/backend/app/providers/pluggy.py
+@@ -742,6 +742,9 @@ class PluggyProvider(BankProvider):
+     _api_key: Optional[str] = None
+     _api_key_expires_at: float = 0
+     _credential_key: tuple[str, str] | None = None
++    # One cached API key per credential pair, so workspaces with their own
++    # Pluggy projects (#829) don't evict each other's key on every call.
++    _api_keys: dict[tuple[str, str], tuple[str, float]] = {}
+ 
+     @property
+     def name(self) -> str:
+@@ -760,6 +763,9 @@ class PluggyProvider(BankProvider):
+         now = time.time()
+         settings = self.settings
+         credential_key = (settings.pluggy_client_id, settings.pluggy_client_secret.get_secret_value())
++        cached = PluggyProvider._api_keys.get(credential_key)
++        if cached and (cached[1] - now) > 300:
++            return cached[0]
+         if self._credential_key == credential_key and self._api_key and (self._api_key_expires_at - now) > 300:
+             return self._api_key
+ 
+@@ -778,6 +784,7 @@ class PluggyProvider(BankProvider):
+         PluggyProvider._credential_key = credential_key
+         # Pluggy API keys last 2 hours
+         PluggyProvider._api_key_expires_at = now + 7200
++        PluggyProvider._api_keys[credential_key] = (data["apiKey"], now + 7200)
+         # Another credential rotation may finish authentication before this
+         # coroutine resumes; return the token from this request's credentials.
+         return data["apiKey"]
+diff --git a/backend/app/services/backup_service.py b/backend/app/services/backup_service.py
+index cffbfc8..bd7d45a 100644
+--- a/backend/app/services/backup_service.py
++++ b/backend/app/services/backup_service.py
+@@ -348,6 +348,7 @@ EXCLUDED_WORKSPACE_TABLES: dict[str, str] = {
+     "agents": "AI agent setup of the optional agents module, tied to its provider",
+     "agent_conversations": "chat history with AI agents",
+     "bank_connections": "provider secrets and bank sessions",
++    "workspace_provider_credentials": "provider secrets (Pluggy per workspace)",
+     "document_extractions": "what a model read from an uploaded document; the transactions it became are backed up",
+     "workspace_document_ai_settings": "which agents LLM connection reads documents; connections are not backed up either",
+     "plugin_connections": "plugin secrets",
+diff --git a/backend/app/services/connection_service.py b/backend/app/services/connection_service.py
+index f9f06ad..4f27332 100644
+--- a/backend/app/services/connection_service.py
++++ b/backend/app/services/connection_service.py
+@@ -63,6 +63,7 @@ from app.providers.base import (
+     TransactionData,
+ )
+ from app.services.provider_settings import resolve_settings
++from app.services import workspace_provider_credentials as workspace_credentials
+ from app.services import oauth_state
+ from app.services import admin_service
+ from app.services import quota_service
+@@ -550,7 +551,8 @@ async def _fetch_holdings(
+     """
+     try:
+         provider = provider or get_provider(
+-            connection.provider, settings=await resolve_settings(session)
++            connection.provider,
++            settings=await workspace_credentials.settings_for_connection(session, connection),
+         )
+         # A plugin's payload may leave holdings out of a run: nothing to sync.
+         if getattr(provider, "holdings_fetched", True) is False:
+@@ -1200,7 +1202,8 @@ async def _sync_holdings(
+     if _HOLDING_TRADES in (connection.settings or {}):
+         try:
+             trade_provider = provider or get_provider(
+-                connection.provider, settings=await resolve_settings(session)
++                connection.provider,
++                settings=await workspace_credentials.settings_for_connection(session, connection),
+             )
+         except ValueError:
+             logger.exception("Provider %s is not configured; skipping trades", source)
+@@ -2004,7 +2007,10 @@ async def get_oauth_url(
+     reconnect_connection_id: Optional[uuid.UUID] = None,
+     session: AsyncSession | None = None,
+ ) -> str:
+-    provider = get_provider(provider_name, settings=await resolve_settings(session))
++    settings, _ = await workspace_credentials.settings_for_new_connection(
++        session, workspace_id, provider_name
++    )
++    provider = get_provider(provider_name, settings=settings)
+     state = await oauth_state.store_state(
+         {
+             "user_id": str(user_id),
+@@ -2028,7 +2034,10 @@ async def get_reauth_url(
+     connection = await get_connection(session, connection_id, workspace_id)
+     if not connection:
+         raise ValueError("Connection not found")
+-    provider = get_provider(connection.provider, settings=await resolve_settings(session))
++    provider = get_provider(
++        connection.provider,
++        settings=await workspace_credentials.settings_for_connection(session, connection),
++    )
+     state = await oauth_state.store_state(
+         {
+             "user_id": str(user_id),
+@@ -2072,8 +2081,17 @@ async def list_provider_institutions(
+ async def create_connect_token(
+     provider_name: str, user_id: uuid.UUID, item_id: str | None = None,
+     session: AsyncSession | None = None,
++    workspace_id: uuid.UUID | None = None,
++    connection: BankConnection | None = None,
+ ) -> dict:
+-    provider = get_provider(provider_name, settings=await resolve_settings(session))
++    if connection is not None and session is not None:
++        # Reopening an item: it lives in the Pluggy project of its own profile.
++        settings = await workspace_credentials.settings_for_connection(session, connection)
++    else:
++        settings, _ = await workspace_credentials.settings_for_new_connection(
++            session, workspace_id, provider_name
++        )
++    provider = get_provider(provider_name, settings=settings)
+     token_data = await provider.create_connect_token(str(user_id), item_id=item_id)
+     return {"access_token": token_data.access_token}
+ 
+@@ -2219,7 +2237,15 @@ async def handle_oauth_callback(
+     if not provider_name:
+         raise ValueError("OAuth callback missing provider")
+ 
+-    provider = get_provider(provider_name, settings=await resolve_settings(session))
++    explicit_reconnect = existing_reconnect is not None
++    if explicit_reconnect:
++        credential_id = existing_reconnect.provider_credential_id
++        settings = await workspace_credentials.settings_for_connection(session, existing_reconnect)
++    else:
++        settings, credential_id = await workspace_credentials.settings_for_new_connection(
++            session, workspace_id, provider_name
++        )
++    provider = get_provider(provider_name, settings=settings)
+     connection_data = await provider.handle_oauth_callback(code)
+ 
+     if existing_reconnect is None:
+@@ -2228,6 +2254,10 @@ async def handle_oauth_callback(
+         )
+ 
+     if existing_reconnect:
++        if not explicit_reconnect:
++            # The new item was created with this workspace's current
++            # credentials, so the matched connection now follows them.
++            existing_reconnect.provider_credential_id = credential_id
+         _reactivate_connection(existing_reconnect, connection_data)
+         await session.commit()
+         await session.refresh(existing_reconnect)
+@@ -2247,6 +2277,7 @@ async def handle_oauth_callback(
+         workspace_id=workspace_id,
+         user_id=user_id,
+         provider=provider_name,
++        provider_credential_id=credential_id,
+         external_id=connection_data.external_id,
+         institution_name=connection_data.institution_name,
+         logo_url=_clean_logo_url(connection_data.logo_url),
+@@ -4961,7 +4992,10 @@ async def _sync_connection(
+     # provider is a server misconfiguration, and the catch-all below would
+     # wrongly stamp the (healthy) connection with status="error".
+     try:
+-        provider = provider or get_provider(connection.provider, settings=await resolve_settings(session))
++        provider = provider or get_provider(
++            connection.provider,
++            settings=await workspace_credentials.settings_for_connection(session, connection),
++        )
+     except ValueError as exc:
+         raise ProviderNotConfiguredError(
+             f"Provider '{connection.provider}' is not configured. "
+diff --git a/backend/app/services/workspace_provider_credentials.py b/backend/app/services/workspace_provider_credentials.py
+new file mode 100644
+index 0000000..4e6e85d
+--- /dev/null
++++ b/backend/app/services/workspace_provider_credentials.py
+@@ -0,0 +1,252 @@
++"""Pluggy credentials scoped to a workspace (#829).
++
++A workspace owner can store the workspace's own Pluggy Client ID/Secret, so
++members of one instance each use their own Pluggy project and connection
++limit. Rules:
++
++* New Pluggy connections use the workspace's active profile and pin it
++  (``BankConnection.provider_credential_id``).
++* A pinned connection always uses its own profile, even after the workspace
++  saves new credentials. A pinned profile that is missing or cannot be
++  decrypted fails loudly: it never falls back to another account.
++* Connections without a pinned profile keep the instance credentials (admin
++  settings or environment), unless ``PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS`` is
++  on, in which case they fail until reconnected.
++* Secrets are encrypted at rest and never returned.
++"""
++from __future__ import annotations
++
++import uuid
++from datetime import datetime, timezone
++
++import httpx
++from pydantic import SecretStr
++from sqlalchemy import func, select, update
++from sqlalchemy.ext.asyncio import AsyncSession
++
++from app.agents.services.crypto import decrypt, encrypt
++from app.core.config import Settings
++from app.core.database import async_session_maker
++from app.models.bank_connection import BankConnection
++from app.models.workspace_provider_credential import WorkspaceProviderCredential
++from app.providers.base import ProviderNotConfiguredError
++from app.providers.credentials import is_configured
++from app.services.provider_settings import can_store_secrets, resolve_settings
++
++PLUGGY = "pluggy"
++_PLUGGY_AUTH_URL = "https://api.pluggy.ai/auth"
++
++
++class WorkspaceCredentialUnavailableError(ProviderNotConfiguredError):
++    """A connection's pinned workspace credential cannot be used.
++
++    Distinct from "not configured": the caller must never substitute other
++    credentials for a connection pinned to a profile.
++    """
++
++
++class InvalidProviderCredentials(ValueError):
++    """The provider rejected the Client ID/Secret."""
++
++
++def _client_id_hint(value: str) -> str:
++    return f"…{value[-4:]}" if len(value) > 4 else "••••"
++
++
++def _with_pluggy(settings: Settings, credential: WorkspaceProviderCredential) -> Settings:
++    secret = decrypt(credential.client_secret_encrypted)
++    if not secret:
++        raise WorkspaceCredentialUnavailableError(
++            "This workspace's Pluggy credentials can no longer be read. "
++            "A workspace owner must save them again."
++        )
++    scoped = settings.model_copy(deep=True)
++    scoped.pluggy_client_id = credential.client_id
++    scoped.pluggy_client_secret = SecretStr(secret)
++    return scoped
++
++
++async def get_active_credential(
++    session: AsyncSession, workspace_id: uuid.UUID, provider: str = PLUGGY
++) -> WorkspaceProviderCredential | None:
++    return await session.scalar(
++        select(WorkspaceProviderCredential)
++        .where(
++            WorkspaceProviderCredential.workspace_id == workspace_id,
++            WorkspaceProviderCredential.provider == provider,
++            WorkspaceProviderCredential.is_active.is_(True),
++        )
++        .order_by(WorkspaceProviderCredential.updated_at.desc())
++        .limit(1)
++    )
++
++
++async def _pinned_credential(
++    session: AsyncSession, workspace_id: uuid.UUID, provider: str, credential_id: uuid.UUID
++) -> WorkspaceProviderCredential:
++    credential = await session.get(WorkspaceProviderCredential, credential_id)
++    if (
++        credential is None
++        or credential.workspace_id != workspace_id
++        or credential.provider != provider
++    ):
++        raise WorkspaceCredentialUnavailableError(
++            "The Pluggy credentials this connection was created with are unavailable."
++        )
++    return credential
++
++
++def _instance_fallback(settings: Settings, provider: str) -> Settings:
++    if provider == PLUGGY and settings.pluggy_require_workspace_credentials:
++        raise ProviderNotConfiguredError(
++            "Pluggy is not configured for this workspace. "
++            "A workspace owner must add the workspace's Pluggy credentials in workspace settings."
++        )
++    return settings
++
++
++async def settings_for_new_connection(
++    session: AsyncSession | None, workspace_id: uuid.UUID | None, provider: str
++) -> tuple[Settings, uuid.UUID | None]:
++    """Settings for starting a connection, and the profile id to pin on it."""
++    if session is None:
++        async with async_session_maker() as owned_session:
++            return await settings_for_new_connection(owned_session, workspace_id, provider)
++    if workspace_id is None:
++        settings = await resolve_settings(session)
++        return (_instance_fallback(settings, provider) if provider == PLUGGY else settings), None
++    settings = await resolve_settings(session)
++    if provider != PLUGGY:
++        return settings, None
++    active = await get_active_credential(session, workspace_id, provider)
++    if active is not None:
++        return _with_pluggy(settings, active), active.id
++    return _instance_fallback(settings, provider), None
++
++
++async def settings_for_connection(session: AsyncSession, connection: BankConnection) -> Settings:
++    """Settings for an existing connection: its pinned profile, or the instance."""
++    settings = await resolve_settings(session)
++    if connection.provider != PLUGGY:
++        return settings
++    if connection.provider_credential_id is not None:
++        credential = await _pinned_credential(
++            session, connection.workspace_id, connection.provider, connection.provider_credential_id
++        )
++        return _with_pluggy(settings, credential)
++    return _instance_fallback(settings, connection.provider)
++
++
++async def verify_pluggy_credentials(client_id: str, client_secret: str) -> None:
++    """Ask Pluggy whether the pair is valid. Raises InvalidProviderCredentials."""
++    try:
++        async with httpx.AsyncClient(timeout=30.0) as client:
++            resp = await client.post(
++                _PLUGGY_AUTH_URL, json={"clientId": client_id, "clientSecret": client_secret}
++            )
++    except httpx.HTTPError as exc:
++        raise InvalidProviderCredentials("Could not reach Pluggy to validate the credentials") from exc
++    if resp.status_code in (400, 401, 403):
++        raise InvalidProviderCredentials("Pluggy rejected this Client ID and Client Secret")
++    try:
++        body = resp.json() if resp.status_code < 400 else {}
++    except ValueError:
++        body = {}
++    if resp.status_code >= 400 or not (body or {}).get("apiKey"):
++        raise InvalidProviderCredentials("Pluggy could not validate the credentials right now")
++
++
++async def save_pluggy_credential(
++    session: AsyncSession,
++    workspace_id: uuid.UUID,
++    user_id: uuid.UUID,
++    client_id: str,
++    client_secret: str,
++) -> WorkspaceProviderCredential:
++    """Validate and store a new active profile; the previous one stays for its connections."""
++    client_id = (client_id or "").strip()
++    client_secret = (client_secret or "").strip()
++    if not client_id or not client_secret:
++        raise ValueError("Pluggy Client ID and Client Secret are required")
++    if not can_store_secrets():
++        raise ValueError("Set a SECRET_KEY of at least 32 characters before saving credentials")
++    await verify_pluggy_credentials(client_id, client_secret)
++
++    await session.execute(
++        update(WorkspaceProviderCredential)
++        .where(
++            WorkspaceProviderCredential.workspace_id == workspace_id,
++            WorkspaceProviderCredential.provider == PLUGGY,
++            WorkspaceProviderCredential.is_active.is_(True),
++        )
++        .values(is_active=False, updated_at=datetime.now(timezone.utc))
++    )
++    await session.flush()
++    credential = WorkspaceProviderCredential(
++        workspace_id=workspace_id,
++        provider=PLUGGY,
++        client_id=client_id,
++        client_secret_encrypted=encrypt(client_secret),
++        is_active=True,
++        created_by_user_id=user_id,
++    )
++    session.add(credential)
++    await session.flush()
++    return credential
++
++
++async def deactivate_pluggy_credential(session: AsyncSession, workspace_id: uuid.UUID) -> bool:
++    """Stop using the active profile for new connections. Pinned connections keep it."""
++    result = await session.execute(
++        update(WorkspaceProviderCredential)
++        .where(
++            WorkspaceProviderCredential.workspace_id == workspace_id,
++            WorkspaceProviderCredential.provider == PLUGGY,
++            WorkspaceProviderCredential.is_active.is_(True),
++        )
++        .values(is_active=False, updated_at=datetime.now(timezone.utc))
++    )
++    return bool(getattr(result, "rowcount", 0))
++
++
++async def pluggy_status(session: AsyncSession, workspace_id: uuid.UUID) -> dict:
++    instance = await resolve_settings(session)
++    active = await get_active_credential(session, workspace_id)
++    instance_connections = (
++        await session.scalar(
++            select(func.count())
++            .select_from(BankConnection)
++            .where(
++                BankConnection.workspace_id == workspace_id,
++                BankConnection.provider == PLUGGY,
++                BankConnection.provider_credential_id.is_(None),
++            )
++        )
++    ) or 0
++    instance_available = is_configured(PLUGGY, instance) and not instance.pluggy_require_workspace_credentials
++    if active is not None:
++        readable = bool(decrypt(active.client_secret_encrypted))
++        source = "workspace" if readable else "unreadable"
++        configured = readable
++        hint = _client_id_hint(active.client_id)
++        updated_at = active.updated_at
++    else:
++        source = "instance" if instance_available else "none"
++        configured = instance_available
++        hint = None
++        updated_at = None
++    return {
++        "provider": PLUGGY,
++        "configured": configured,
++        "source": source,
++        "client_id_hint": hint,
++        "updated_at": updated_at,
++        "instance_available": instance_available,
++        "require_workspace_credentials": instance.pluggy_require_workspace_credentials,
++        "instance_connection_count": instance_connections,
++        "can_store_secrets": can_store_secrets(),
++    }
++
++
++async def workspace_pluggy_configured(session: AsyncSession, workspace_id: uuid.UUID) -> bool:
++    return bool((await pluggy_status(session, workspace_id))["configured"])
+diff --git a/backend/tests/api_contract/baseline.json b/backend/tests/api_contract/baseline.json
+index fb64736..6825fcc 100644
+--- a/backend/tests/api_contract/baseline.json
++++ b/backend/tests/api_contract/baseline.json
+@@ -49,6 +49,7 @@
+   "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 401,
+   "DELETE /api/ui/layouts/{surface}": 401,
+   "DELETE /api/users/me/email-change": 401,
++  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 401,
+   "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 401,
+   "GET /api/access-log/mine": 401,
+   "GET /api/access-tokens": 401,
+@@ -234,6 +235,7 @@
+   "GET /api/users/me": 401,
+   "GET /api/workspaces": 401,
+   "GET /api/workspaces/current": 401,
++  "GET /api/workspaces/{workspace_id}/integrations/pluggy": 401,
+   "GET /api/workspaces/{workspace_id}/members": 401,
+   "GET /api/workspaces/{workspace_id}/stats": 401,
+   "PATCH /api/accounts/{account_id}": 401,
+@@ -424,7 +426,8 @@
+   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+   "PUT /api/plugins/connections/{connection_id}/values": 404,
+   "PUT /api/reconciliation/rules/{node}/order": 401,
+-  "PUT /api/ui/layouts/{surface}": 401
++  "PUT /api/ui/layouts/{surface}": 401,
++  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 401
+  },
+  "empty": {
+   "PATCH /api/admin/settings/{key}": 422,
+@@ -513,7 +516,8 @@
+   "PUT /api/operator/modules/{user_id}": 404,
+   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+   "PUT /api/reconciliation/rules/{node}/order": 422,
+-  "PUT /api/ui/layouts/{surface}": 422
++  "PUT /api/ui/layouts/{surface}": 422,
++  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
+  },
+  "ok": {
+   "DELETE /api/access-tokens/{token_id}": 404,
+@@ -565,6 +569,7 @@
+   "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 204,
+   "DELETE /api/ui/layouts/{surface}": 204,
+   "DELETE /api/users/me/email-change": 204,
++  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 200,
+   "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 400,
+   "GET /api/access-log/mine": 200,
+   "GET /api/access-tokens": 200,
+@@ -748,6 +753,7 @@
+   "GET /api/users/me": 200,
+   "GET /api/workspaces": 200,
+   "GET /api/workspaces/current": 200,
++  "GET /api/workspaces/{workspace_id}/integrations/pluggy": 200,
+   "GET /api/workspaces/{workspace_id}/members": 200,
+   "GET /api/workspaces/{workspace_id}/stats": 200,
+   "PATCH /api/accounts/{account_id}": 200,
+@@ -938,7 +944,8 @@
+   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+   "PUT /api/plugins/connections/{connection_id}/values": 404,
+   "PUT /api/reconciliation/rules/{node}/order": 400,
+-  "PUT /api/ui/layouts/{surface}": 200
++  "PUT /api/ui/layouts/{surface}": 200,
++  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
+  },
+  "unknown_id": {
+   "DELETE /api/access-tokens/{token_id}": 404,
+@@ -983,6 +990,7 @@
+   "DELETE /api/rules/{rule_id}": 404,
+   "DELETE /api/transactions/{transaction_id}": 404,
+   "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 404,
++  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 404,
+   "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 404,
+   "GET /api/accounts/{account_id}": 404,
+   "GET /api/accounts/{account_id}/balance-history": 404,
+@@ -1040,6 +1048,7 @@
+   "GET /api/transactions/{transaction_id}/attachments/{attachment_id}": 404,
+   "GET /api/transactions/{transaction_id}/transfer-candidates": 404,
+   "GET /api/transactions/{transaction_id}/transfer-pair": 404,
++  "GET /api/workspaces/{workspace_id}/integrations/pluggy": 404,
+   "GET /api/workspaces/{workspace_id}/members": 404,
+   "GET /api/workspaces/{workspace_id}/stats": 404,
+   "PATCH /api/accounts/{account_id}": 404,
+@@ -1134,7 +1143,8 @@
+   "PUT /api/operator/modules/{user_id}": 404,
+   "PUT /api/operator/quotas/{user_id}": 404,
+   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+-  "PUT /api/plugins/connections/{connection_id}/values": 404
++  "PUT /api/plugins/connections/{connection_id}/values": 404,
++  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
+  },
+  "viewer": {
+   "DELETE /api/access-tokens/{token_id}": 404,
+@@ -1184,6 +1194,7 @@
+   "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 403,
+   "DELETE /api/ui/layouts/{surface}": 204,
+   "DELETE /api/users/me/email-change": 204,
++  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 403,
+   "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 403,
+   "PATCH /api/accounts/{account_id}": 403,
+   "PATCH /api/accounts/{account_id}/linked-cards": 403,
+@@ -1367,6 +1378,7 @@
+   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+   "PUT /api/plugins/connections/{connection_id}/values": 404,
+   "PUT /api/reconciliation/rules/{node}/order": 403,
+-  "PUT /api/ui/layouts/{surface}": 200
++  "PUT /api/ui/layouts/{surface}": 200,
++  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
+  }
+ }
+diff --git a/backend/tests/test_workspace_provider_credentials.py b/backend/tests/test_workspace_provider_credentials.py
+new file mode 100644
+index 0000000..6e538f4
+--- /dev/null
++++ b/backend/tests/test_workspace_provider_credentials.py
+@@ -0,0 +1,273 @@
++"""Pluggy credentials scoped to a workspace (#829)."""
++import secrets
++import uuid
++from datetime import datetime, timezone
++from unittest.mock import AsyncMock, patch
++
++import pytest
++from pydantic import SecretStr
++from sqlalchemy import select
++
++from app.core.config import get_settings
++from app.models.bank_connection import BankConnection
++from app.models.user import User
++from app.models.workspace import Workspace
++from app.models.workspace_provider_credential import WorkspaceProviderCredential
++from app.providers.base import ProviderNotConfiguredError
++from app.services import workspace_provider_credentials as wpc
++
++VERIFY = "app.services.workspace_provider_credentials.verify_pluggy_credentials"
++
++
++@pytest.fixture(autouse=True)
++def strong_secret_key(monkeypatch):
++    from app.agents.services.crypto import _fernet
++
++    monkeypatch.setattr(get_settings(), "secret_key", SecretStr(secrets.token_hex(32)))
++    _fernet.cache_clear()
++    yield
++    _fernet.cache_clear()
++
++
++@pytest.fixture
++def instance_pluggy(monkeypatch):
++    monkeypatch.setattr(get_settings(), "pluggy_client_id", "instance-id")
++    monkeypatch.setattr(get_settings(), "pluggy_client_secret", SecretStr("instance-secret"))
++
++
++@pytest.fixture
++def no_instance_pluggy(monkeypatch):
++    monkeypatch.setattr(get_settings(), "pluggy_client_id", "")
++    monkeypatch.setattr(get_settings(), "pluggy_client_secret", SecretStr(""))
++
++
++def _connection(user: User, workspace: Workspace, credential_id=None) -> BankConnection:
++    return BankConnection(
++        id=uuid.uuid4(),
++        user_id=user.id,
++        workspace_id=workspace.id,
++        provider="pluggy",
++        provider_credential_id=credential_id,
++        external_id=f"item-{uuid.uuid4()}",
++        institution_name="Banco",
++        credentials={"item_id": "item"},
++        status="active",
++        created_at=datetime.now(timezone.utc),
++    )
++
++
++@pytest.mark.asyncio
++async def test_save_encrypts_and_new_connections_use_workspace_profile(
++    session, test_user, test_workspace, instance_pluggy
++):
++    with patch(VERIFY, new=AsyncMock()) as verify:
++        cred = await wpc.save_pluggy_credential(
++            session, test_workspace.id, test_user.id, " ws-id ", " ws-secret "
++        )
++    verify.assert_awaited_once_with("ws-id", "ws-secret")
++    assert cred.client_id == "ws-id"
++    assert "ws-secret" not in cred.client_secret_encrypted
++
++    settings, pinned = await wpc.settings_for_new_connection(session, test_workspace.id, "pluggy")
++    assert pinned == cred.id
++    assert settings.pluggy_client_id == "ws-id"
++    assert settings.pluggy_client_secret.get_secret_value() == "ws-secret"
++    # The process-wide settings are untouched.
++    assert get_settings().pluggy_client_id == "instance-id"
++
++
++@pytest.mark.asyncio
++async def test_invalid_credentials_are_never_stored(session, test_user, test_workspace):
++    with patch(VERIFY, new=AsyncMock(side_effect=wpc.InvalidProviderCredentials("nope"))):
++        with pytest.raises(wpc.InvalidProviderCredentials):
++            await wpc.save_pluggy_credential(session, test_workspace.id, test_user.id, "a", "b")
++    rows = (await session.scalars(select(WorkspaceProviderCredential))).all()
++    assert rows == []
++
++
++@pytest.mark.asyncio
++async def test_pinned_connection_keeps_its_profile_after_rotation(
++    session, test_user, test_workspace, instance_pluggy
++):
++    with patch(VERIFY, new=AsyncMock()):
++        first = await wpc.save_pluggy_credential(session, test_workspace.id, test_user.id, "one", "s1")
++        conn = _connection(test_user, test_workspace, first.id)
++        session.add(conn)
++        await session.flush()
++        second = await wpc.save_pluggy_credential(session, test_workspace.id, test_user.id, "two", "s2")
++
++    assert (await wpc.get_active_credential(session, test_workspace.id)).id == second.id
++    settings = await wpc.settings_for_connection(session, conn)
++    assert settings.pluggy_client_id == "one"
++    assert settings.pluggy_client_secret.get_secret_value() == "s1"
++
++
++@pytest.mark.asyncio
++async def test_unreadable_pinned_profile_never_falls_back(
++    session, test_user, test_workspace, instance_pluggy
++):
++    with patch(VERIFY, new=AsyncMock()):
++        cred = await wpc.save_pluggy_credential(session, test_workspace.id, test_user.id, "one", "s1")
++    cred.client_secret_encrypted = "not-a-fernet-token"
++    conn = _connection(test_user, test_workspace, cred.id)
++    session.add(conn)
++    await session.flush()
++    with pytest.raises(wpc.WorkspaceCredentialUnavailableError):
++        await wpc.settings_for_connection(session, conn)
++
++
++@pytest.mark.asyncio
++async def test_profile_from_another_workspace_is_refused(
++    session, test_user, test_workspace, instance_pluggy
++):
++    other = Workspace(id=uuid.uuid4(), name="Outro", kind="shared", created_by_user_id=test_user.id)
++    session.add(other)
++    await session.flush()
++    with patch(VERIFY, new=AsyncMock()):
++        foreign = await wpc.save_pluggy_credential(session, other.id, test_user.id, "x", "y")
++    conn = _connection(test_user, test_workspace, foreign.id)
++    session.add(conn)
++    await session.flush()
++    with pytest.raises(wpc.WorkspaceCredentialUnavailableError):
++        await wpc.settings_for_connection(session, conn)
++
++
++@pytest.mark.asyncio
++async def test_legacy_connection_uses_instance_unless_required(
++    session, test_user, test_workspace, instance_pluggy, monkeypatch
++):
++    conn = _connection(test_user, test_workspace)
++    session.add(conn)
++    await session.flush()
++    settings = await wpc.settings_for_connection(session, conn)
++    assert settings.pluggy_client_id == "instance-id"
++
++    monkeypatch.setattr(get_settings(), "pluggy_require_workspace_credentials", True)
++    with pytest.raises(ProviderNotConfiguredError):
++        await wpc.settings_for_connection(session, conn)
++    with pytest.raises(ProviderNotConfiguredError):
++        await wpc.settings_for_new_connection(session, test_workspace.id, "pluggy")
++
++
++@pytest.mark.asyncio
++async def test_other_providers_are_unaffected(session, test_workspace):
++    settings, pinned = await wpc.settings_for_new_connection(session, test_workspace.id, "enable_banking")
++    assert pinned is None
++
++
++@pytest.mark.asyncio
++async def test_api_owner_can_set_and_status_hides_secret(
++    client, auth_headers, test_workspace, no_instance_pluggy
++):
++    url = f"/api/workspaces/{test_workspace.id}/integrations/pluggy"
++    r = await client.get(url, headers=auth_headers)
++    assert r.status_code == 200
++    assert r.json()["configured"] is False
++    assert r.json()["source"] == "none"
++
++    with patch(VERIFY, new=AsyncMock()):
++        r = await client.put(
++            url, headers=auth_headers,
++            json={"client_id": "abcd-1234", "client_secret": "top-secret-value"},
++        )
++    assert r.status_code == 200, r.text
++    body = r.json()
++    assert body["configured"] is True
++    assert body["source"] == "workspace"
++    assert body["client_id_hint"] == "…1234"
++    assert "top-secret-value" not in r.text
++
++    providers = await client.get("/api/connections/providers", headers=auth_headers)
++    pluggy = next(p for p in providers.json()["providers"] if p["name"] == "pluggy")
++    assert pluggy["configured"] is True
++
++    r = await client.delete(url, headers=auth_headers)
++    assert r.status_code == 200
++    assert r.json()["source"] == "none"
++
++
++@pytest.mark.asyncio
++async def test_api_rejects_invalid_credentials(client, auth_headers, test_workspace):
++    url = f"/api/workspaces/{test_workspace.id}/integrations/pluggy"
++    with patch(VERIFY, new=AsyncMock(side_effect=wpc.InvalidProviderCredentials("Pluggy rejected"))):
++        r = await client.put(url, headers=auth_headers, json={"client_id": "a", "client_secret": "b"})
++    assert r.status_code == 400
++    assert "Pluggy rejected" in r.json()["detail"]
++
++
++@pytest.mark.asyncio
++async def test_api_viewer_cannot_set_credentials(client, viewer_auth_headers, test_workspace):
++    url = f"/api/workspaces/{test_workspace.id}/integrations/pluggy"
++    with patch(VERIFY, new=AsyncMock()):
++        r = await client.put(
++            url, headers=viewer_auth_headers, json={"client_id": "a", "client_secret": "b"}
++        )
++    assert r.status_code == 403
++    assert (await client.get(url, headers=viewer_auth_headers)).status_code == 200
++
++
++@pytest.mark.asyncio
++async def test_api_outsider_cannot_read_status(client, auth_headers, session, test_user):
++    other = Workspace(id=uuid.uuid4(), name="Alheio", kind="shared", created_by_user_id=uuid.uuid4())
++    session.add(other)
++    await session.commit()
++    r = await client.get(f"/api/workspaces/{other.id}/integrations/pluggy", headers=auth_headers)
++    assert r.status_code in (403, 404)
++
++
++@pytest.mark.asyncio
++async def test_connect_token_uses_workspace_credentials(
++    session, test_user, test_workspace, instance_pluggy
++):
++    from app.services import connection_service
++
++    with patch(VERIFY, new=AsyncMock()):
++        await wpc.save_pluggy_credential(session, test_workspace.id, test_user.id, "ws-id", "ws-secret")
++
++    seen = {}
++
++    class FakeProvider:
++        def __init__(self, settings):
++            seen["id"] = settings.pluggy_client_id
++
++        async def create_connect_token(self, user_id, item_id=None):
++            class T:
++                access_token = "tok"
++            return T()
++
++    with patch.object(connection_service, "get_provider", lambda name, settings=None: FakeProvider(settings)):
++        out = await connection_service.create_connect_token(
++            "pluggy", test_user.id, session=session, workspace_id=test_workspace.id
++        )
++    assert out == {"access_token": "tok"}
++    assert seen["id"] == "ws-id"
++
++
++@pytest.mark.asyncio
++async def test_oauth_callback_pins_new_connection(
++    session, test_user, test_workspace, instance_pluggy
++):
++    from app.providers.base import ConnectionData
++    from app.services import connection_service
++
++    with patch(VERIFY, new=AsyncMock()):
++        cred = await wpc.save_pluggy_credential(session, test_workspace.id, test_user.id, "ws-id", "ws-secret")
++    await session.commit()
++
++    class FakeProvider:
++        def __init__(self, settings):
++            assert settings.pluggy_client_id == "ws-id"
++
++        async def handle_oauth_callback(self, code):
++            return ConnectionData(
++                external_id="item-1", institution_name="Banco", credentials={"item_id": "item-1"},
++                accounts=[],
++            )
++
++    with patch.object(connection_service, "get_provider", lambda name, settings=None: FakeProvider(settings)), \
++         patch.object(connection_service, "sync_connection", new=AsyncMock(), create=True):
++        conn = await connection_service.handle_oauth_callback(
++            session, test_workspace.id, test_user.id, "item-1", provider_name="pluggy"
++        )
++    assert conn is not None
++    assert conn.provider_credential_id == cred.id
+diff --git a/backend/tests/test_write_permission_coverage.py b/backend/tests/test_write_permission_coverage.py
+index d6aa6bf..23d53e6 100644
+--- a/backend/tests/test_write_permission_coverage.py
++++ b/backend/tests/test_write_permission_coverage.py
+@@ -76,6 +76,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
+     ("POST", "/api/workspaces/{workspace_id}/members"): "owner floor inside the handler",
+     ("PATCH", "/api/workspaces/{workspace_id}/members/{member_user_id}"): "owner floor inside the handler",
+     ("DELETE", "/api/workspaces/{workspace_id}/members/{member_user_id}"): "owner floor inside the handler",
++    ("PUT", "/api/workspaces/{workspace_id}/integrations/pluggy"): "owner floor inside the handler",
++    ("DELETE", "/api/workspaces/{workspace_id}/integrations/pluggy"): "owner floor inside the handler",
+     # Deliberate: a POST that persists nothing. See the comment on the route.
+     ("POST", "/api/transactions/import/preview"): "parses an upload and returns a preview; writes nothing",
+     # Same shape for investment orders: the upload has to be a body, and the
+diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
+index 1810982..3494cb6 100644
+--- a/docker-compose.prod.yml
++++ b/docker-compose.prod.yml
+@@ -33,6 +33,7 @@ x-backend-env: &backend-env
+   PLUGGY_CLIENT_ID: ${PLUGGY_CLIENT_ID:-}
+   PLUGGY_CLIENT_SECRET: ${PLUGGY_CLIENT_SECRET:-}
+   PLUGGY_OAUTH_REDIRECT_URI: ${PLUGGY_OAUTH_REDIRECT_URI:-}
++  PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS: ${PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS:-false}
+   ENABLE_BANKING_APP_ID: ${ENABLE_BANKING_APP_ID:-}
+   ENABLE_BANKING_PRIVATE_KEY_FILE: ${ENABLE_BANKING_PRIVATE_KEY_FILE:-/app/secrets/enable_banking_private.pem}
+   ENABLE_BANKING_API_URL: ${ENABLE_BANKING_API_URL:-https://api.enablebanking.com}
+diff --git a/docker-compose.yml b/docker-compose.yml
+index 58e9c63..1c48392 100644
+--- a/docker-compose.yml
++++ b/docker-compose.yml
+@@ -36,6 +36,7 @@ x-backend-env: &backend-env
+   PLUGGY_CLIENT_ID: ${PLUGGY_CLIENT_ID:-}
+   PLUGGY_CLIENT_SECRET: ${PLUGGY_CLIENT_SECRET:-}
+   PLUGGY_OAUTH_REDIRECT_URI: ${PLUGGY_OAUTH_REDIRECT_URI:-}
++  PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS: ${PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS:-false}
+   ENABLE_BANKING_APP_ID: ${ENABLE_BANKING_APP_ID:-}
+   ENABLE_BANKING_PRIVATE_KEY_FILE: ${ENABLE_BANKING_PRIVATE_KEY_FILE:-/app/secrets/enable_banking_private.pem}
+   ENABLE_BANKING_API_URL: ${ENABLE_BANKING_API_URL:-https://api.enablebanking.com}
+diff --git a/frontend/src/components/workspace-pluggy-section.tsx b/frontend/src/components/workspace-pluggy-section.tsx
+new file mode 100644
+index 0000000..6609018
+--- /dev/null
++++ b/frontend/src/components/workspace-pluggy-section.tsx
+@@ -0,0 +1,198 @@
++import { useState } from 'react'
++import { useTranslation } from 'react-i18next'
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
++import { toast } from 'sonner'
++import { AlertTriangle, CheckCircle2, KeyRound } from 'lucide-react'
++import api from '@/lib/api'
++import { Button } from '@/components/ui/button'
++import { Input } from '@/components/ui/input'
++import { Label } from '@/components/ui/label'
++
++type PluggyStatus = {
++  provider: string
++  configured: boolean
++  source: 'workspace' | 'instance' | 'none' | 'unreadable'
++  client_id_hint: string | null
++  updated_at: string | null
++  instance_available: boolean
++  require_workspace_credentials: boolean
++  instance_connection_count: number
++  can_store_secrets: boolean
++}
++
++function errorDetail(err: unknown): string | undefined {
++  const detail = (err as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
++  return typeof detail === 'string' ? detail : undefined
++}
++
++/**
++ * This workspace's own Pluggy Client ID/Secret (#829), so each workspace uses
++ * its own Pluggy project and connection limit. The secret is write-only.
++ */
++export function WorkspacePluggySection({
++  workspaceId,
++  canManage,
++}: {
++  workspaceId: string
++  canManage: boolean
++}) {
++  const { t } = useTranslation()
++  const queryClient = useQueryClient()
++  const queryKey = ['workspace-pluggy', workspaceId]
++  const [editing, setEditing] = useState(false)
++  const [clientId, setClientId] = useState('')
++  const [clientSecret, setClientSecret] = useState('')
++
++  const { data: status, isLoading } = useQuery({
++    queryKey,
++    queryFn: async (): Promise<PluggyStatus> => {
++      const { data } = await api.get(`/workspaces/${workspaceId}/integrations/pluggy`)
++      return data
++    },
++  })
++
++  const invalidate = () => {
++    queryClient.invalidateQueries({ queryKey })
++    queryClient.invalidateQueries({ queryKey: ['connections', 'providers'] })
++  }
++
++  const save = useMutation({
++    mutationFn: async () => {
++      const { data } = await api.put(`/workspaces/${workspaceId}/integrations/pluggy`, {
++        client_id: clientId.trim(),
++        client_secret: clientSecret.trim(),
++      })
++      return data as PluggyStatus
++    },
++    onSuccess: () => {
++      toast.success(t('workspacePluggy.saved'))
++      setEditing(false)
++      setClientId('')
++      setClientSecret('')
++      invalidate()
++    },
++    onError: (err) => toast.error(errorDetail(err) ?? t('workspacePluggy.saveError')),
++  })
++
++  const remove = useMutation({
++    mutationFn: async () => {
++      await api.delete(`/workspaces/${workspaceId}/integrations/pluggy`)
++    },
++    onSuccess: () => {
++      toast.success(t('workspacePluggy.removed'))
++      invalidate()
++    },
++    onError: (err) => toast.error(errorDetail(err) ?? t('workspacePluggy.saveError')),
++  })
++
++  if (isLoading || !status) return null
++
++  const sourceText =
++    status.source === 'workspace'
++      ? t('workspacePluggy.sourceWorkspace', { hint: status.client_id_hint ?? '' })
++      : status.source === 'instance'
++        ? t('workspacePluggy.sourceInstance')
++        : status.source === 'unreadable'
++          ? t('workspacePluggy.sourceUnreadable')
++          : t('workspacePluggy.sourceNone')
++
++  return (
++    <section className="space-y-4 rounded-xl border bg-card p-6">
++      <div className="flex items-start justify-between gap-4">
++        <div className="space-y-1">
++          <h2 className="text-base font-semibold flex items-center gap-2">
++            <KeyRound className="h-4 w-4" />
++            {t('workspacePluggy.title')}
++          </h2>
++          <p className="text-sm text-muted-foreground">{t('workspacePluggy.description')}</p>
++        </div>
++        {canManage && !editing && (
++          <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
++            {status.source === 'workspace' ? t('workspacePluggy.replace') : t('workspacePluggy.configure')}
++          </Button>
++        )}
++      </div>
++
++      <div className="flex items-center gap-2 text-sm">
++        {status.configured ? (
++          <CheckCircle2 className="h-4 w-4 text-emerald-600" />
++        ) : (
++          <AlertTriangle className="h-4 w-4 text-amber-600" />
++        )}
++        <span>{sourceText}</span>
++      </div>
++
++      {status.source === 'workspace' && status.instance_connection_count > 0 && (
++        <p className="text-xs text-muted-foreground">
++          {t('workspacePluggy.instanceConnections', { count: status.instance_connection_count })}
++        </p>
++      )}
++
++      {canManage && editing && (
++        <form
++          className="grid gap-3 sm:grid-cols-2"
++          onSubmit={(e) => {
++            e.preventDefault()
++            save.mutate()
++          }}
++        >
++          <div className="space-y-1.5">
++            <Label htmlFor="pluggy-client-id">{t('workspacePluggy.clientId')}</Label>
++            <Input
++              id="pluggy-client-id"
++              autoComplete="off"
++              value={clientId}
++              onChange={(e) => setClientId(e.target.value)}
++              required
++            />
++          </div>
++          <div className="space-y-1.5">
++            <Label htmlFor="pluggy-client-secret">{t('workspacePluggy.clientSecret')}</Label>
++            <Input
++              id="pluggy-client-secret"
++              type="password"
++              autoComplete="new-password"
++              value={clientSecret}
++              onChange={(e) => setClientSecret(e.target.value)}
++              required
++            />
++          </div>
++          <p className="text-xs text-muted-foreground sm:col-span-2">{t('workspacePluggy.hint')}</p>
++          {!status.can_store_secrets && (
++            <p className="text-xs text-amber-700 sm:col-span-2">{t('workspacePluggy.weakSecretKey')}</p>
++          )}
++          <div className="flex gap-2 sm:col-span-2">
++            <Button type="submit" disabled={save.isPending || !clientId.trim() || !clientSecret.trim()}>
++              {save.isPending ? t('workspacePluggy.validating') : t('workspacePluggy.save')}
++            </Button>
++            <Button
++              type="button"
++              variant="ghost"
++              onClick={() => {
++                setEditing(false)
++                setClientId('')
++                setClientSecret('')
++              }}
++            >
++              {t('workspacePluggy.cancel')}
++            </Button>
++          </div>
++        </form>
++      )}
++
++      {canManage && !editing && status.source === 'workspace' && (
++        <Button
++          variant="ghost"
++          size="sm"
++          className="text-destructive"
++          disabled={remove.isPending}
++          onClick={() => {
++            if (window.confirm(t('workspacePluggy.removeConfirm'))) remove.mutate()
++          }}
++        >
++          {t('workspacePluggy.remove')}
++        </Button>
++      )}
++    </section>
++  )
++}
+diff --git a/frontend/src/locales/cs.json b/frontend/src/locales/cs.json
+index 4f3619f..a819478 100644
+--- a/frontend/src/locales/cs.json
++++ b/frontend/src/locales/cs.json
+@@ -4748,5 +4748,28 @@
+     "range": "{{from}}–{{to}} z {{total}}",
+     "updated": "Pracovní prostor aktualizován",
+     "managedBy": "spravuje {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/de.json b/frontend/src/locales/de.json
+index 3c74d93..645a5e6 100644
+--- a/frontend/src/locales/de.json
++++ b/frontend/src/locales/de.json
+@@ -4537,5 +4537,28 @@
+     "range": "{{from}}–{{to}} von {{total}}",
+     "updated": "Arbeitsbereich aktualisiert",
+     "managedBy": "verwaltet von {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/el.json b/frontend/src/locales/el.json
+index 94f0bf9..62c421c 100644
+--- a/frontend/src/locales/el.json
++++ b/frontend/src/locales/el.json
+@@ -4536,5 +4536,28 @@
+     "range": "{{from}}–{{to}} από {{total}}",
+     "updated": "Ο χώρος εργασίας ενημερώθηκε",
+     "managedBy": "διαχείριση: {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/en.json b/frontend/src/locales/en.json
+index ddcc378..6192f2c 100644
+--- a/frontend/src/locales/en.json
++++ b/frontend/src/locales/en.json
+@@ -4536,5 +4536,28 @@
+     "range": "{{from}}–{{to}} of {{total}}",
+     "updated": "Workspace updated",
+     "managedBy": "managed by {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/es.json b/frontend/src/locales/es.json
+index 7e3d200..b91e5bc 100644
+--- a/frontend/src/locales/es.json
++++ b/frontend/src/locales/es.json
+@@ -4551,5 +4551,28 @@
+     "range": "{{from}}–{{to}} de {{total}}",
+     "updated": "Espacio de trabajo actualizado",
+     "managedBy": "gestionado por {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/fr.json b/frontend/src/locales/fr.json
+index b8e7458..caa3fbc 100644
+--- a/frontend/src/locales/fr.json
++++ b/frontend/src/locales/fr.json
+@@ -4551,5 +4551,28 @@
+     "range": "{{from}}–{{to}} sur {{total}}",
+     "updated": "Espace de travail mis à jour",
+     "managedBy": "géré par {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/he.json b/frontend/src/locales/he.json
+index 2e77667..8959926 100644
+--- a/frontend/src/locales/he.json
++++ b/frontend/src/locales/he.json
+@@ -4576,5 +4576,28 @@
+     "range": "{{from}}–{{to}} מתוך {{total}}",
+     "updated": "סביבת העבודה עודכנה",
+     "managedBy": "בניהול {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/hi.json b/frontend/src/locales/hi.json
+index 519bbe4..cf38453 100644
+--- a/frontend/src/locales/hi.json
++++ b/frontend/src/locales/hi.json
+@@ -4536,5 +4536,28 @@
+     "range": "{{total}} में से {{from}}–{{to}}",
+     "updated": "वर्कस्पेस अपडेट किया गया",
+     "managedBy": "{{email}} द्वारा प्रबंधित"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/hu.json b/frontend/src/locales/hu.json
+index c030663..4035138 100644
+--- a/frontend/src/locales/hu.json
++++ b/frontend/src/locales/hu.json
+@@ -4536,5 +4536,28 @@
+     "range": "{{from}}–{{to}} / {{total}}",
+     "updated": "Munkaterület frissítve",
+     "managedBy": "kezeli: {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/it.json b/frontend/src/locales/it.json
+index 8c93623..995c40a 100644
+--- a/frontend/src/locales/it.json
++++ b/frontend/src/locales/it.json
+@@ -4551,5 +4551,28 @@
+     "range": "{{from}}–{{to}} di {{total}}",
+     "updated": "Spazio di lavoro aggiornato",
+     "managedBy": "gestito da {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/ja.json b/frontend/src/locales/ja.json
+index 5ec4c5a..9b614e9 100644
+--- a/frontend/src/locales/ja.json
++++ b/frontend/src/locales/ja.json
+@@ -4536,5 +4536,28 @@
+     "range": "{{total}}件中 {{from}}–{{to}}件",
+     "updated": "ワークスペースを更新しました",
+     "managedBy": "管理者: {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/nl.json b/frontend/src/locales/nl.json
+index aee35bc..ee82e29 100644
+--- a/frontend/src/locales/nl.json
++++ b/frontend/src/locales/nl.json
+@@ -4538,5 +4538,28 @@
+     "range": "{{from}}–{{to}} van {{total}}",
+     "updated": "Werkruimte bijgewerkt",
+     "managedBy": "beheerd door {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/pl.json b/frontend/src/locales/pl.json
+index 0ff8d40..6b4788e 100644
+--- a/frontend/src/locales/pl.json
++++ b/frontend/src/locales/pl.json
+@@ -4698,5 +4698,28 @@
+     "range": "{{from}}–{{to}} z {{total}}",
+     "updated": "Przestrzeń robocza zaktualizowana",
+     "managedBy": "zarządza: {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/pt-BR.json b/frontend/src/locales/pt-BR.json
+index 5fa802f..b764d5c 100644
+--- a/frontend/src/locales/pt-BR.json
++++ b/frontend/src/locales/pt-BR.json
+@@ -4551,5 +4551,28 @@
+     "range": "{{from}}–{{to}} de {{total}}",
+     "updated": "Espaço de trabalho atualizado",
+     "managedBy": "gerido por {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (conexões bancárias)",
++    "description": "As credenciais Pluggy deste workspace. Cada workspace pode usar o próprio projeto Pluggy, então conexões e limites não são compartilhados com outros workspaces deste servidor.",
++    "sourceWorkspace": "Usando as credenciais deste workspace (Client ID {{hint}}).",
++    "sourceInstance": "Usando as credenciais Pluggy compartilhadas do servidor.",
++    "sourceNone": "Não configurado. Adicione as credenciais Pluggy deste workspace para conectar bancos.",
++    "sourceUnreadable": "As credenciais salvas não podem mais ser lidas. Salve-as novamente.",
++    "instanceConnections": "{{count}} conexão(ões) antiga(s) ainda usam as credenciais compartilhadas do servidor. Reconecte-as para passá-las a este workspace.",
++    "configure": "Configurar",
++    "replace": "Substituir",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Crie uma aplicação em dashboard.pluggy.ai e copie o Client ID e o Client Secret. Eles são validados com o Pluggy e guardados criptografados; o secret nunca é mostrado de novo.",
++    "weakSecretKey": "A SECRET_KEY do servidor é fraca demais para guardar segredos. Peça ao administrador para definir uma com pelo menos 32 caracteres.",
++    "save": "Salvar",
++    "validating": "Validando…",
++    "cancel": "Cancelar",
++    "saved": "Credenciais Pluggy salvas.",
++    "saveError": "Não foi possível salvar as credenciais Pluggy.",
++    "remove": "Parar de usar estas credenciais",
++    "removeConfirm": "Novas conexões deixarão de usar estas credenciais. As conexões existentes continuam funcionando. Continuar?",
++    "removed": "As credenciais não serão mais usadas em novas conexões."
+   }
+ }
+diff --git a/frontend/src/locales/pt-PT.json b/frontend/src/locales/pt-PT.json
+index bc297f5..9c3738f 100644
+--- a/frontend/src/locales/pt-PT.json
++++ b/frontend/src/locales/pt-PT.json
+@@ -4550,5 +4550,28 @@
+     "range": "{{from}}–{{to}} de {{total}}",
+     "updated": "Espaço de trabalho atualizado",
+     "managedBy": "gerido por {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (conexões bancárias)",
++    "description": "As credenciais Pluggy deste workspace. Cada workspace pode usar o próprio projeto Pluggy, então conexões e limites não são compartilhados com outros workspaces deste servidor.",
++    "sourceWorkspace": "Usando as credenciais deste workspace (Client ID {{hint}}).",
++    "sourceInstance": "Usando as credenciais Pluggy compartilhadas do servidor.",
++    "sourceNone": "Não configurado. Adicione as credenciais Pluggy deste workspace para conectar bancos.",
++    "sourceUnreadable": "As credenciais salvas não podem mais ser lidas. Salve-as novamente.",
++    "instanceConnections": "{{count}} conexão(ões) antiga(s) ainda usam as credenciais compartilhadas do servidor. Reconecte-as para passá-las a este workspace.",
++    "configure": "Configurar",
++    "replace": "Substituir",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Crie uma aplicação em dashboard.pluggy.ai e copie o Client ID e o Client Secret. Eles são validados com o Pluggy e guardados criptografados; o secret nunca é mostrado de novo.",
++    "weakSecretKey": "A SECRET_KEY do servidor é fraca demais para guardar segredos. Peça ao administrador para definir uma com pelo menos 32 caracteres.",
++    "save": "Salvar",
++    "validating": "Validando…",
++    "cancel": "Cancelar",
++    "saved": "Credenciais Pluggy salvas.",
++    "saveError": "Não foi possível salvar as credenciais Pluggy.",
++    "remove": "Parar de usar estas credenciais",
++    "removeConfirm": "Novas conexões deixarão de usar estas credenciais. As conexões existentes continuam funcionando. Continuar?",
++    "removed": "As credenciais não serão mais usadas em novas conexões."
+   }
+ }
+diff --git a/frontend/src/locales/ru.json b/frontend/src/locales/ru.json
+index cbe4db7..e92c600 100644
+--- a/frontend/src/locales/ru.json
++++ b/frontend/src/locales/ru.json
+@@ -4609,5 +4609,28 @@
+     "range": "{{from}}–{{to}} из {{total}}",
+     "updated": "Рабочее пространство обновлено",
+     "managedBy": "управляет {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/sk.json b/frontend/src/locales/sk.json
+index daedf4c..bd000a7 100644
+--- a/frontend/src/locales/sk.json
++++ b/frontend/src/locales/sk.json
+@@ -4732,5 +4732,28 @@
+     "range": "{{from}}–{{to}} z {{total}}",
+     "updated": "Pracovný priestor aktualizovaný",
+     "managedBy": "spravuje {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/uk.json b/frontend/src/locales/uk.json
+index 370c01d..cd355ba 100644
+--- a/frontend/src/locales/uk.json
++++ b/frontend/src/locales/uk.json
+@@ -4609,5 +4609,28 @@
+     "range": "{{from}}–{{to}} із {{total}}",
+     "updated": "Робочий простір оновлено",
+     "managedBy": "керує {{email}}"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/locales/zh-CN.json b/frontend/src/locales/zh-CN.json
+index 8438e78..88da681 100644
+--- a/frontend/src/locales/zh-CN.json
++++ b/frontend/src/locales/zh-CN.json
+@@ -4536,5 +4536,28 @@
+     "range": "第 {{from}}–{{to}} 条，共 {{total}} 条",
+     "updated": "工作区已更新",
+     "managedBy": "由 {{email}} 管理"
++  },
++  "workspacePluggy": {
++    "title": "Pluggy (bank connections)",
++    "description": "This workspace's own Pluggy credentials. Each workspace can use its own Pluggy project, so connections and limits are not shared with other workspaces on this server.",
++    "sourceWorkspace": "Using this workspace's credentials (Client ID {{hint}}).",
++    "sourceInstance": "Using the server's shared Pluggy credentials.",
++    "sourceNone": "Not configured. Add this workspace's Pluggy credentials to connect banks.",
++    "sourceUnreadable": "The saved credentials can no longer be read. Save them again.",
++    "instanceConnections": "{{count}} older connection(s) still use the server's shared credentials. Reconnect them to move them to this workspace.",
++    "configure": "Configure",
++    "replace": "Replace",
++    "clientId": "Client ID",
++    "clientSecret": "Client Secret",
++    "hint": "Create an application at dashboard.pluggy.ai and copy its Client ID and Client Secret. They are validated with Pluggy and stored encrypted; the secret is never shown again.",
++    "weakSecretKey": "The server's SECRET_KEY is too weak to store secrets. Ask the administrator to set one with at least 32 characters.",
++    "save": "Save",
++    "validating": "Validating…",
++    "cancel": "Cancel",
++    "saved": "Pluggy credentials saved.",
++    "saveError": "Could not save the Pluggy credentials.",
++    "remove": "Stop using these credentials",
++    "removeConfirm": "New connections will stop using these credentials. Existing connections keep working. Continue?",
++    "removed": "Credentials will no longer be used for new connections."
+   }
+ }
+diff --git a/frontend/src/pages/workspace-settings.tsx b/frontend/src/pages/workspace-settings.tsx
+index 87fec20..c4cdc91 100644
+--- a/frontend/src/pages/workspace-settings.tsx
++++ b/frontend/src/pages/workspace-settings.tsx
+@@ -20,6 +20,7 @@ import { Skeleton } from '@/components/ui/skeleton'
+ import { IconPicker } from '@/components/icon-picker'
+ import { PluginsSection } from '@/components/plugins-section'
+ import { DocumentAiSettingsSection } from '@/components/document-ai-settings-section'
++import { WorkspacePluggySection } from '@/components/workspace-pluggy-section'
+ import { useFeatureFlags } from '@/hooks/use-feature-flags'
+ import { CategoryIcon } from '@/components/category-icon'
+ import {
+@@ -623,6 +624,8 @@ export default function WorkspaceSettingsPage() {
+           workspace kinds. */}
+       {current.kind === 'business' && <AccountantExportSection />}
+ 
++      <WorkspacePluggySection workspaceId={current.id} canManage={canManage} />
++
+       {pluginsEnabled && <PluginsSection />}
+ 
+       {documentAiEnabled && canManage && <DocumentAiSettingsSection />}
+-- 
+2.43.0
+
+
+From 5573df03c07d33b43679c08dc7764d7af4d27499 Mon Sep 17 00:00:00 2001
+From: Edgard <edgardbsc@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 02:58:06 -0300
+Subject: [PATCH 2/2] fix: reconnect OAuth and trade sync follow the
+ connection's pinned Pluggy profile
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01MhXfvKnQFy1Byz5YWq1JLG
+---
+ backend/app/services/connection_service.py | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/backend/app/services/connection_service.py b/backend/app/services/connection_service.py
+index 4f27332..b12357c 100644
+--- a/backend/app/services/connection_service.py
++++ b/backend/app/services/connection_service.py
+@@ -1205,7 +1205,7 @@ async def _sync_holdings(
+                 connection.provider,
+                 settings=await workspace_credentials.settings_for_connection(session, connection),
+             )
+-        except ValueError:
++        except (ValueError, ProviderNotConfiguredError):
+             logger.exception("Provider %s is not configured; skipping trades", source)
+         else:
+             await _import_holding_trades(
+@@ -2007,9 +2007,17 @@ async def get_oauth_url(
+     reconnect_connection_id: Optional[uuid.UUID] = None,
+     session: AsyncSession | None = None,
+ ) -> str:
+-    settings, _ = await workspace_credentials.settings_for_new_connection(
+-        session, workspace_id, provider_name
++    reconnect_target = (
++        await get_connection(session, reconnect_connection_id, workspace_id)
++        if reconnect_connection_id and session is not None
++        else None
+     )
++    if reconnect_target is not None:
++        settings = await workspace_credentials.settings_for_connection(session, reconnect_target)
++    else:
++        settings, _ = await workspace_credentials.settings_for_new_connection(
++            session, workspace_id, provider_name
++        )
+     provider = get_provider(provider_name, settings=settings)
+     state = await oauth_state.store_state(
+         {
+-- 
+2.43.0
+
