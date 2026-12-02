@@ -1,34 +1,21 @@
-From 1f6a90030e68b70fd8046a55a90e0b0a2d602bbc Mon Sep 17 00:00:00 2001
+From 1b302f032947c547226e551f73fc2f7cc77ed93a Mon Sep 17 00:00:00 2001
 From: Edgard <edgardbsc@users.noreply.github.com>
-Date: Tue, 1 Dec 2026 02:56:34 -0300
-Subject: [PATCH 1/2] feat: Pluggy credentials per workspace (#829)
+Date: Tue, 1 Dec 2026 23:13:49 -0300
+Subject: [PATCH] feat: Pluggy credentials per workspace (#829)
 
 Each workspace owner can store the workspace's own Pluggy Client ID and
-Client Secret in workspace settings, so members of one instance use their
-own Pluggy project and connection limit instead of the instance one.
-
-- New table workspace_provider_credentials (migration 142); the secret is
-  validated with Pluggy, encrypted with the existing Fernet key and never
-  returned. One active profile per workspace.
-- bank_connections.provider_credential_id pins the profile a connection was
-  created with: rotating the workspace credentials never moves an existing
-  connection, and a missing/unreadable pinned profile fails instead of
-  falling back to another account.
-- Connections without a pinned profile keep the instance credentials, unless
-  PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS=true.
-- Connect token, OAuth/widget callback, reauth, sync, holdings and trades
-  resolve the workspace-scoped settings; GET /connections/providers reports
-  Pluggy availability for the caller's workspace.
-- Pluggy API keys are cached per credential pair.
-- Credentials are excluded from backups.
-- Owner-only GET/PUT/DELETE /api/workspaces/{id}/integrations/pluggy and a
-  workspace settings card, translated keys in every locale.
+Client Secret, so members of one instance use their own Pluggy project and
+connection limit. Connections pin the profile that created them; an
+unreadable pinned profile never falls back to other credentials.
+PLUGGY_REQUIRE_WORKSPACE_CREDENTIALS=true disables the instance fallback.
+Migration 149 adds workspace_provider_credentials and
+bank_connections.provider_credential_id.
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 Claude-Session: https://claude.ai/code/session_01MhXfvKnQFy1Byz5YWq1JLG
 ---
- .../142_workspace_provider_credentials.py     |  91 ++++++
- backend/app/api/connections.py                |  45 ++-
+ .../149_workspace_provider_credentials.py     |  91 ++++++
+ backend/app/api/connections.py                |  44 ++-
  backend/app/api/workspace_integrations.py     |  88 ++++++
  backend/app/core/config.py                    |   5 +
  backend/app/main.py                           |   2 +
@@ -37,7 +24,7 @@ Claude-Session: https://claude.ai/code/session_01MhXfvKnQFy1Byz5YWq1JLG
  .../models/workspace_provider_credential.py   |  51 ++++
  backend/app/providers/pluggy.py               |   7 +
  backend/app/services/backup_service.py        |   1 +
- backend/app/services/connection_service.py    |  48 ++-
+ backend/app/services/connection_service.py    |  58 +++-
  .../workspace_provider_credentials.py         | 252 ++++++++++++++++
  backend/tests/api_contract/baseline.json      |  22 +-
  .../test_workspace_provider_credentials.py    | 273 ++++++++++++++++++
@@ -65,19 +52,19 @@ Claude-Session: https://claude.ai/code/session_01MhXfvKnQFy1Byz5YWq1JLG
  frontend/src/locales/uk.json                  |  23 ++
  frontend/src/locales/zh-CN.json               |  23 ++
  frontend/src/pages/workspace-settings.tsx     |   3 +
- 38 files changed, 1521 insertions(+), 16 deletions(-)
- create mode 100644 backend/alembic/versions/142_workspace_provider_credentials.py
+ 38 files changed, 1527 insertions(+), 19 deletions(-)
+ create mode 100644 backend/alembic/versions/149_workspace_provider_credentials.py
  create mode 100644 backend/app/api/workspace_integrations.py
  create mode 100644 backend/app/models/workspace_provider_credential.py
  create mode 100644 backend/app/services/workspace_provider_credentials.py
  create mode 100644 backend/tests/test_workspace_provider_credentials.py
  create mode 100644 frontend/src/components/workspace-pluggy-section.tsx
 
-diff --git a/backend/alembic/versions/142_workspace_provider_credentials.py b/backend/alembic/versions/142_workspace_provider_credentials.py
+diff --git a/backend/alembic/versions/149_workspace_provider_credentials.py b/backend/alembic/versions/149_workspace_provider_credentials.py
 new file mode 100644
-index 0000000..25411c0
+index 0000000..e485e91
 --- /dev/null
-+++ b/backend/alembic/versions/142_workspace_provider_credentials.py
++++ b/backend/alembic/versions/149_workspace_provider_credentials.py
 @@ -0,0 +1,91 @@
 +"""workspace-scoped provider credentials (Pluggy per workspace)
 +
@@ -85,8 +72,8 @@ index 0000000..25411c0
 +pins the profile that created it. Null keeps a connection on the instance
 +credentials (#829).
 +
-+Revision ID: 142
-+Revises: 141
++Revision ID: 149
++Revises: 148
 +"""
 +
 +from typing import Sequence, Union
@@ -95,8 +82,8 @@ index 0000000..25411c0
 +from alembic import op
 +from sqlalchemy.dialects import postgresql
 +
-+revision: str = "142"
-+down_revision: Union[str, None] = "141"
++revision: str = "149"
++down_revision: Union[str, None] = "148"
 +branch_labels: Union[str, Sequence[str], None] = None
 +depends_on: Union[str, Sequence[str], None] = None
 +
@@ -171,21 +158,22 @@ index 0000000..25411c0
 +    )
 +    op.drop_table("workspace_provider_credentials")
 diff --git a/backend/app/api/connections.py b/backend/app/api/connections.py
-index f826484..1092a0b 100644
+index e6fdac2..5174b3f 100644
 --- a/backend/app/api/connections.py
 +++ b/backend/app/api/connections.py
-@@ -1,8 +1,10 @@
+@@ -1,9 +1,11 @@
  import uuid
 +from typing import Optional
  
  from fastapi import APIRouter, Depends, HTTPException, Request, status
  from sqlalchemy.ext.asyncio import AsyncSession
  
+ from app.core.config import get_settings
 +from app.core.auth import _session_user
  from app.core.database import get_async_session
  from app.core.feature_flags import feature_flag
  from app.core.workspace_context import (
-@@ -10,6 +12,7 @@ from app.core.workspace_context import (
+@@ -11,6 +13,7 @@ from app.core.workspace_context import (
      current_workspace,
      current_writable_workspace,
  )
@@ -193,7 +181,7 @@ index f826484..1092a0b 100644
  from app.plugins import connections as plugin_connections
  from app.plugins import runner as plugin_runner
  from app.plugins.provider import is_plugin_provider
-@@ -40,12 +43,45 @@ router = APIRouter(prefix="/api/connections", tags=["connections"])
+@@ -41,19 +44,47 @@ router = APIRouter(prefix="/api/connections", tags=["connections"])
  
  @router.get("/providers")
  async def get_available_providers(
@@ -201,16 +189,20 @@ index f826484..1092a0b 100644
 +    user: Optional[User] = Depends(_session_user),
      session: AsyncSession = Depends(get_async_session),
  ):
--    """List all known open finance providers with configuration status."""
-+    """List all known open finance providers with configuration status.
-+
+     """List all known open finance providers with configuration status.
+ 
+     `managed` tells the connect dialog it speaks to a customer of a hosted
+     instance, whose operator sets the providers up (ADR 0045).
 +    Pluggy reports whether *this workspace* can connect: its own credentials,
 +    or the instance ones when workspaces may fall back to them.
-+    """
+     """
 +    from app.services import workspace_provider_credentials as workspace_credentials
      from app.services.provider_settings import resolve_settings
  
--    return {"providers": all_known_providers(await resolve_settings(session))}
+-    return {
+-        "providers": all_known_providers(await resolve_settings(session)),
+-        "managed": get_settings().managed_instance,
+-    }
 +    providers = all_known_providers(await resolve_settings(session))
 +    workspace_id = (
 +        await _optional_workspace_id(request, user, session) if user is not None else None
@@ -222,7 +214,7 @@ index f826484..1092a0b 100644
 +        for item in providers:
 +            if item["name"] == "pluggy":
 +                item["configured"] = pluggy_ready
-+    return {"providers": providers}
++    return {"providers": providers, "managed": get_settings().managed_instance}
 +
 +
 +async def _optional_workspace_id(request: Request, user: User, session: AsyncSession):
@@ -241,7 +233,7 @@ index f826484..1092a0b 100644
  
  
  @router.post("/connect-token", response_model=ConnectTokenResponse)
-@@ -57,7 +93,7 @@ async def create_connect_token(
+@@ -65,7 +96,7 @@ async def create_connect_token(
      """Create a connect token for widget-based bank connection flows."""
      try:
          token_data = await connection_service.create_connect_token(
@@ -250,7 +242,7 @@ index f826484..1092a0b 100644
          )
          return ConnectTokenResponse(**token_data)
      except ValueError as e:
-@@ -290,7 +326,8 @@ async def get_reconnect_token(
+@@ -298,7 +329,8 @@ async def get_reconnect_token(
  
      try:
          token_data = await connection_service.create_connect_token(
@@ -355,10 +347,10 @@ index 0000000..c79448a
 +    await session.commit()
 +    return await workspace_credentials.pluggy_status(session, workspace_id)
 diff --git a/backend/app/core/config.py b/backend/app/core/config.py
-index 8007208..eca39d9 100644
+index b524295..580386e 100644
 --- a/backend/app/core/config.py
 +++ b/backend/app/core/config.py
-@@ -109,6 +109,11 @@ class Settings(BaseSettings):
+@@ -140,6 +140,11 @@ class Settings(BaseSettings):
      # Set explicitly only when the URL registered in the provider dashboard
      # differs from where the app is served.
      pluggy_oauth_redirect_uri: str = ""
@@ -371,27 +363,27 @@ index 8007208..eca39d9 100644
      # Off by default: no third-party call happens until a deploy opts in.
      brasilapi_institution_lookup_enabled: bool = False
 diff --git a/backend/app/main.py b/backend/app/main.py
-index a8616db..76182d7 100644
+index 10fab24..6a5d090 100644
 --- a/backend/app/main.py
 +++ b/backend/app/main.py
-@@ -56,6 +56,7 @@ from app.api.transactions import router as transactions_router
- from app.api.two_factor import router as two_factor_router
+@@ -58,6 +58,7 @@ from app.api.two_factor import router as two_factor_router
  from app.api.user_lookup import router as user_lookup_router
  from app.api.workspaces import router as workspaces_router
+ from app.api.invitations import router as invitations_router
 +from app.api.workspace_integrations import router as workspace_integrations_router
  from app.api.access_log import router as access_log_router
  from app.api.account_email import router as account_email_router
  from app.api.users_me import router as users_me_router
-@@ -313,6 +314,7 @@ app.include_router(quotas_router)
- app.include_router(products_router)
+@@ -320,6 +321,7 @@ app.include_router(products_router)
  app.include_router(settings_router)
  app.include_router(workspaces_router)
+ app.include_router(invitations_router)
 +app.include_router(workspace_integrations_router)
  app.include_router(access_tokens_router)
+ app.include_router(token_info_router)
  app.include_router(plugins_router)
- app.include_router(ui_layouts_router)
 diff --git a/backend/app/models/__init__.py b/backend/app/models/__init__.py
-index c94ee5f..db04824 100644
+index bba3667..d0ebec2 100644
 --- a/backend/app/models/__init__.py
 +++ b/backend/app/models/__init__.py
 @@ -7,6 +7,7 @@ from app.models.workspace import Workspace, WorkspaceMember, WorkspaceTaxId
@@ -402,7 +394,7 @@ index c94ee5f..db04824 100644
  from app.models.institution import Institution
  from app.models.account import Account
  from app.models.account_card import AccountCard
-@@ -79,6 +80,7 @@ __all__ = [
+@@ -81,6 +82,7 @@ __all__ = [
      "Category",
      "CategoryGroup",
      "BankConnection",
@@ -519,10 +511,10 @@ index 1f789c2..b48c758 100644
          # coroutine resumes; return the token from this request's credentials.
          return data["apiKey"]
 diff --git a/backend/app/services/backup_service.py b/backend/app/services/backup_service.py
-index cffbfc8..bd7d45a 100644
+index b474170..a812650 100644
 --- a/backend/app/services/backup_service.py
 +++ b/backend/app/services/backup_service.py
-@@ -348,6 +348,7 @@ EXCLUDED_WORKSPACE_TABLES: dict[str, str] = {
+@@ -354,6 +354,7 @@ EXCLUDED_WORKSPACE_TABLES: dict[str, str] = {
      "agents": "AI agent setup of the optional agents module, tied to its provider",
      "agent_conversations": "chat history with AI agents",
      "bank_connections": "provider secrets and bank sessions",
@@ -531,10 +523,10 @@ index cffbfc8..bd7d45a 100644
      "workspace_document_ai_settings": "which agents LLM connection reads documents; connections are not backed up either",
      "plugin_connections": "plugin secrets",
 diff --git a/backend/app/services/connection_service.py b/backend/app/services/connection_service.py
-index f9f06ad..4f27332 100644
+index 85ac7a6..07ba4f4 100644
 --- a/backend/app/services/connection_service.py
 +++ b/backend/app/services/connection_service.py
-@@ -63,6 +63,7 @@ from app.providers.base import (
+@@ -70,6 +70,7 @@ from app.providers.base import (
      TransactionData,
  )
  from app.services.provider_settings import resolve_settings
@@ -542,7 +534,7 @@ index f9f06ad..4f27332 100644
  from app.services import oauth_state
  from app.services import admin_service
  from app.services import quota_service
-@@ -550,7 +551,8 @@ async def _fetch_holdings(
+@@ -557,7 +558,8 @@ async def _fetch_holdings(
      """
      try:
          provider = provider or get_provider(
@@ -552,7 +544,7 @@ index f9f06ad..4f27332 100644
          )
          # A plugin's payload may leave holdings out of a run: nothing to sync.
          if getattr(provider, "holdings_fetched", True) is False:
-@@ -1200,7 +1202,8 @@ async def _sync_holdings(
+@@ -1207,9 +1209,10 @@ async def _sync_holdings(
      if _HOLDING_TRADES in (connection.settings or {}):
          try:
              trade_provider = provider or get_provider(
@@ -560,21 +552,32 @@ index f9f06ad..4f27332 100644
 +                connection.provider,
 +                settings=await workspace_credentials.settings_for_connection(session, connection),
              )
-         except ValueError:
+-        except ValueError:
++        except (ValueError, ProviderNotConfiguredError):
              logger.exception("Provider %s is not configured; skipping trades", source)
-@@ -2004,7 +2007,10 @@ async def get_oauth_url(
+         else:
+             await _import_holding_trades(
+@@ -2081,7 +2084,18 @@ async def get_oauth_url(
      reconnect_connection_id: Optional[uuid.UUID] = None,
      session: AsyncSession | None = None,
  ) -> str:
 -    provider = get_provider(provider_name, settings=await resolve_settings(session))
-+    settings, _ = await workspace_credentials.settings_for_new_connection(
-+        session, workspace_id, provider_name
++    reconnect_target = (
++        await get_connection(session, reconnect_connection_id, workspace_id)
++        if reconnect_connection_id and session is not None
++        else None
 +    )
++    if reconnect_target is not None:
++        settings = await workspace_credentials.settings_for_connection(session, reconnect_target)
++    else:
++        settings, _ = await workspace_credentials.settings_for_new_connection(
++            session, workspace_id, provider_name
++        )
 +    provider = get_provider(provider_name, settings=settings)
      state = await oauth_state.store_state(
          {
              "user_id": str(user_id),
-@@ -2028,7 +2034,10 @@ async def get_reauth_url(
+@@ -2105,7 +2119,10 @@ async def get_reauth_url(
      connection = await get_connection(session, connection_id, workspace_id)
      if not connection:
          raise ValueError("Connection not found")
@@ -586,7 +589,7 @@ index f9f06ad..4f27332 100644
      state = await oauth_state.store_state(
          {
              "user_id": str(user_id),
-@@ -2072,8 +2081,17 @@ async def list_provider_institutions(
+@@ -2149,8 +2166,17 @@ async def list_provider_institutions(
  async def create_connect_token(
      provider_name: str, user_id: uuid.UUID, item_id: str | None = None,
      session: AsyncSession | None = None,
@@ -605,7 +608,7 @@ index f9f06ad..4f27332 100644
      token_data = await provider.create_connect_token(str(user_id), item_id=item_id)
      return {"access_token": token_data.access_token}
  
-@@ -2219,7 +2237,15 @@ async def handle_oauth_callback(
+@@ -2296,7 +2322,15 @@ async def handle_oauth_callback(
      if not provider_name:
          raise ValueError("OAuth callback missing provider")
  
@@ -622,7 +625,7 @@ index f9f06ad..4f27332 100644
      connection_data = await provider.handle_oauth_callback(code)
  
      if existing_reconnect is None:
-@@ -2228,6 +2254,10 @@ async def handle_oauth_callback(
+@@ -2305,6 +2339,10 @@ async def handle_oauth_callback(
          )
  
      if existing_reconnect:
@@ -633,7 +636,7 @@ index f9f06ad..4f27332 100644
          _reactivate_connection(existing_reconnect, connection_data)
          await session.commit()
          await session.refresh(existing_reconnect)
-@@ -2247,6 +2277,7 @@ async def handle_oauth_callback(
+@@ -2324,6 +2362,7 @@ async def handle_oauth_callback(
          workspace_id=workspace_id,
          user_id=user_id,
          provider=provider_name,
@@ -641,7 +644,7 @@ index f9f06ad..4f27332 100644
          external_id=connection_data.external_id,
          institution_name=connection_data.institution_name,
          logo_url=_clean_logo_url(connection_data.logo_url),
-@@ -4961,7 +4992,10 @@ async def _sync_connection(
+@@ -5038,7 +5077,10 @@ async def _sync_connection(
      # provider is a server misconfiguration, and the catch-all below would
      # wrongly stamp the (healthy) connection with status="error".
      try:
@@ -912,109 +915,109 @@ index 0000000..4e6e85d
 +async def workspace_pluggy_configured(session: AsyncSession, workspace_id: uuid.UUID) -> bool:
 +    return bool((await pluggy_status(session, workspace_id))["configured"])
 diff --git a/backend/tests/api_contract/baseline.json b/backend/tests/api_contract/baseline.json
-index fb64736..6825fcc 100644
+index cce4f94..7d7be92 100644
 --- a/backend/tests/api_contract/baseline.json
 +++ b/backend/tests/api_contract/baseline.json
-@@ -49,6 +49,7 @@
+@@ -51,6 +51,7 @@
    "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 401,
    "DELETE /api/ui/layouts/{surface}": 401,
    "DELETE /api/users/me/email-change": 401,
 +  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 401,
+   "DELETE /api/workspaces/{workspace_id}/invitations/{invitation_id}": 401,
    "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 401,
    "GET /api/access-log/mine": 401,
-   "GET /api/access-tokens": 401,
-@@ -234,6 +235,7 @@
+@@ -241,6 +242,7 @@
    "GET /api/users/me": 401,
    "GET /api/workspaces": 401,
    "GET /api/workspaces/current": 401,
 +  "GET /api/workspaces/{workspace_id}/integrations/pluggy": 401,
+   "GET /api/workspaces/{workspace_id}/invitations": 401,
    "GET /api/workspaces/{workspace_id}/members": 401,
    "GET /api/workspaces/{workspace_id}/stats": 401,
-   "PATCH /api/accounts/{account_id}": 401,
-@@ -424,7 +426,8 @@
-   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+@@ -438,7 +440,8 @@
    "PUT /api/plugins/connections/{connection_id}/values": 404,
    "PUT /api/reconciliation/rules/{node}/order": 401,
+   "PUT /api/transactions/{transaction_id}/reimbursements": 401,
 -  "PUT /api/ui/layouts/{surface}": 401
 +  "PUT /api/ui/layouts/{surface}": 401,
 +  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 401
   },
   "empty": {
-   "PATCH /api/admin/settings/{key}": 422,
-@@ -513,7 +516,8 @@
-   "PUT /api/operator/modules/{user_id}": 404,
+   "DELETE /api/operator/accounts/{user_id}/closing": 404,
+@@ -535,7 +538,8 @@
    "PUT /api/operator/quotas/{user_id}/excess-date": 404,
    "PUT /api/reconciliation/rules/{node}/order": 422,
+   "PUT /api/transactions/{transaction_id}/reimbursements": 422,
 -  "PUT /api/ui/layouts/{surface}": 422
 +  "PUT /api/ui/layouts/{surface}": 422,
 +  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
   },
   "ok": {
    "DELETE /api/access-tokens/{token_id}": 404,
-@@ -565,6 +569,7 @@
+@@ -589,6 +593,7 @@
    "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 204,
    "DELETE /api/ui/layouts/{surface}": 204,
    "DELETE /api/users/me/email-change": 204,
 +  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 200,
+   "DELETE /api/workspaces/{workspace_id}/invitations/{invitation_id}": 404,
    "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 400,
    "GET /api/access-log/mine": 200,
-   "GET /api/access-tokens": 200,
-@@ -748,6 +753,7 @@
+@@ -777,6 +782,7 @@
    "GET /api/users/me": 200,
    "GET /api/workspaces": 200,
    "GET /api/workspaces/current": 200,
 +  "GET /api/workspaces/{workspace_id}/integrations/pluggy": 200,
+   "GET /api/workspaces/{workspace_id}/invitations": 200,
    "GET /api/workspaces/{workspace_id}/members": 200,
    "GET /api/workspaces/{workspace_id}/stats": 200,
-   "PATCH /api/accounts/{account_id}": 200,
-@@ -938,7 +944,8 @@
-   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+@@ -974,7 +980,8 @@
    "PUT /api/plugins/connections/{connection_id}/values": 404,
    "PUT /api/reconciliation/rules/{node}/order": 400,
+   "PUT /api/transactions/{transaction_id}/reimbursements": 200,
 -  "PUT /api/ui/layouts/{surface}": 200
 +  "PUT /api/ui/layouts/{surface}": 200,
 +  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
   },
   "unknown_id": {
    "DELETE /api/access-tokens/{token_id}": 404,
-@@ -983,6 +990,7 @@
+@@ -1021,6 +1028,7 @@
    "DELETE /api/rules/{rule_id}": 404,
    "DELETE /api/transactions/{transaction_id}": 404,
    "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 404,
 +  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 404,
+   "DELETE /api/workspaces/{workspace_id}/invitations/{invitation_id}": 404,
    "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 404,
    "GET /api/accounts/{account_id}": 404,
-   "GET /api/accounts/{account_id}/balance-history": 404,
-@@ -1040,6 +1048,7 @@
-   "GET /api/transactions/{transaction_id}/attachments/{attachment_id}": 404,
+@@ -1081,6 +1089,7 @@
+   "GET /api/transactions/{transaction_id}/reimbursements": 404,
    "GET /api/transactions/{transaction_id}/transfer-candidates": 404,
    "GET /api/transactions/{transaction_id}/transfer-pair": 404,
 +  "GET /api/workspaces/{workspace_id}/integrations/pluggy": 404,
+   "GET /api/workspaces/{workspace_id}/invitations": 404,
    "GET /api/workspaces/{workspace_id}/members": 404,
    "GET /api/workspaces/{workspace_id}/stats": 404,
-   "PATCH /api/accounts/{account_id}": 404,
-@@ -1134,7 +1143,8 @@
-   "PUT /api/operator/modules/{user_id}": 404,
+@@ -1180,7 +1189,8 @@
    "PUT /api/operator/quotas/{user_id}": 404,
    "PUT /api/operator/quotas/{user_id}/excess-date": 404,
--  "PUT /api/plugins/connections/{connection_id}/values": 404
-+  "PUT /api/plugins/connections/{connection_id}/values": 404,
+   "PUT /api/plugins/connections/{connection_id}/values": 404,
+-  "PUT /api/transactions/{transaction_id}/reimbursements": 404
++  "PUT /api/transactions/{transaction_id}/reimbursements": 404,
 +  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
   },
   "viewer": {
    "DELETE /api/access-tokens/{token_id}": 404,
-@@ -1184,6 +1194,7 @@
+@@ -1232,6 +1242,7 @@
    "DELETE /api/transactions/{transaction_id}/attachments/{attachment_id}": 403,
    "DELETE /api/ui/layouts/{surface}": 204,
    "DELETE /api/users/me/email-change": 204,
 +  "DELETE /api/workspaces/{workspace_id}/integrations/pluggy": 403,
+   "DELETE /api/workspaces/{workspace_id}/invitations/{invitation_id}": 403,
    "DELETE /api/workspaces/{workspace_id}/members/{member_user_id}": 403,
    "PATCH /api/accounts/{account_id}": 403,
-   "PATCH /api/accounts/{account_id}/linked-cards": 403,
-@@ -1367,6 +1378,7 @@
-   "PUT /api/operator/quotas/{user_id}/excess-date": 404,
+@@ -1422,6 +1433,7 @@
    "PUT /api/plugins/connections/{connection_id}/values": 404,
    "PUT /api/reconciliation/rules/{node}/order": 403,
+   "PUT /api/transactions/{transaction_id}/reimbursements": 403,
 -  "PUT /api/ui/layouts/{surface}": 200
 +  "PUT /api/ui/layouts/{surface}": 200,
 +  "PUT /api/workspaces/{workspace_id}/integrations/pluggy": 422
@@ -1300,11 +1303,11 @@ index 0000000..6e538f4
 +    assert conn is not None
 +    assert conn.provider_credential_id == cred.id
 diff --git a/backend/tests/test_write_permission_coverage.py b/backend/tests/test_write_permission_coverage.py
-index d6aa6bf..23d53e6 100644
+index 74d7722..c124f4b 100644
 --- a/backend/tests/test_write_permission_coverage.py
 +++ b/backend/tests/test_write_permission_coverage.py
-@@ -76,6 +76,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
-     ("POST", "/api/workspaces/{workspace_id}/members"): "owner floor inside the handler",
+@@ -81,6 +81,8 @@ ALLOWLIST: dict[tuple[str, str], str] = {
+     ("POST", "/api/invitations/accept-new"): "creates the account the token was sent to; no session yet",
      ("PATCH", "/api/workspaces/{workspace_id}/members/{member_user_id}"): "owner floor inside the handler",
      ("DELETE", "/api/workspaces/{workspace_id}/members/{member_user_id}"): "owner floor inside the handler",
 +    ("PUT", "/api/workspaces/{workspace_id}/integrations/pluggy"): "owner floor inside the handler",
@@ -1313,7 +1316,7 @@ index d6aa6bf..23d53e6 100644
      ("POST", "/api/transactions/import/preview"): "parses an upload and returns a preview; writes nothing",
      # Same shape for investment orders: the upload has to be a body, and the
 diff --git a/docker-compose.prod.yml b/docker-compose.prod.yml
-index 1810982..3494cb6 100644
+index c3e544d..74c08dc 100644
 --- a/docker-compose.prod.yml
 +++ b/docker-compose.prod.yml
 @@ -33,6 +33,7 @@ x-backend-env: &backend-env
@@ -1325,7 +1328,7 @@ index 1810982..3494cb6 100644
    ENABLE_BANKING_PRIVATE_KEY_FILE: ${ENABLE_BANKING_PRIVATE_KEY_FILE:-/app/secrets/enable_banking_private.pem}
    ENABLE_BANKING_API_URL: ${ENABLE_BANKING_API_URL:-https://api.enablebanking.com}
 diff --git a/docker-compose.yml b/docker-compose.yml
-index 58e9c63..1c48392 100644
+index 40e66f7..28879da 100644
 --- a/docker-compose.yml
 +++ b/docker-compose.yml
 @@ -36,6 +36,7 @@ x-backend-env: &backend-env
@@ -1541,13 +1544,13 @@ index 0000000..6609018
 +  )
 +}
 diff --git a/frontend/src/locales/cs.json b/frontend/src/locales/cs.json
-index 4f3619f..a819478 100644
+index ac9fc2c..54f5cd1 100644
 --- a/frontend/src/locales/cs.json
 +++ b/frontend/src/locales/cs.json
-@@ -4748,5 +4748,28 @@
-     "range": "{{from}}–{{to}} z {{total}}",
-     "updated": "Pracovní prostor aktualizován",
-     "managedBy": "spravuje {{email}}"
+@@ -4875,5 +4875,28 @@
+     "gone": "Tato pozvánka už neplatí. Požádejte odesílatele o novou.",
+     "missing": "Tento odkaz je neúplný. Otevřete odkaz z pozvánky znovu.",
+     "accountExists": "Účet s touto adresou už existuje. Přihlaste se a pozvánku přijměte."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1574,13 +1577,13 @@ index 4f3619f..a819478 100644
    }
  }
 diff --git a/frontend/src/locales/de.json b/frontend/src/locales/de.json
-index 3c74d93..645a5e6 100644
+index 8d066cc..7ad8baa 100644
 --- a/frontend/src/locales/de.json
 +++ b/frontend/src/locales/de.json
-@@ -4537,5 +4537,28 @@
-     "range": "{{from}}–{{to}} von {{total}}",
-     "updated": "Arbeitsbereich aktualisiert",
-     "managedBy": "verwaltet von {{email}}"
+@@ -4664,5 +4664,28 @@
+     "gone": "Diese Einladung ist nicht mehr gültig. Bitte die Person, die sie gesendet hat, um eine neue.",
+     "missing": "Dieser Link ist unvollständig. Öffne den Link aus der Einladung erneut.",
+     "accountExists": "Für diese Adresse gibt es bereits ein Konto. Melde dich an, um die Einladung anzunehmen."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1607,13 +1610,13 @@ index 3c74d93..645a5e6 100644
    }
  }
 diff --git a/frontend/src/locales/el.json b/frontend/src/locales/el.json
-index 94f0bf9..62c421c 100644
+index 44c9af0..0332f12 100644
 --- a/frontend/src/locales/el.json
 +++ b/frontend/src/locales/el.json
-@@ -4536,5 +4536,28 @@
-     "range": "{{from}}–{{to}} από {{total}}",
-     "updated": "Ο χώρος εργασίας ενημερώθηκε",
-     "managedBy": "διαχείριση: {{email}}"
+@@ -4663,5 +4663,28 @@
+     "gone": "Αυτή η πρόσκληση δεν ισχύει πλέον. Ζητήστε νέα από όποιον την έστειλε.",
+     "missing": "Ο σύνδεσμος είναι ελλιπής. Ανοίξτε ξανά τον σύνδεσμο της πρόσκλησης.",
+     "accountExists": "Υπάρχει ήδη λογαριασμός με αυτή τη διεύθυνση. Συνδεθείτε για να αποδεχτείτε την πρόσκληση."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1640,13 +1643,13 @@ index 94f0bf9..62c421c 100644
    }
  }
 diff --git a/frontend/src/locales/en.json b/frontend/src/locales/en.json
-index ddcc378..6192f2c 100644
+index 9b28606..25f9e4a 100644
 --- a/frontend/src/locales/en.json
 +++ b/frontend/src/locales/en.json
-@@ -4536,5 +4536,28 @@
-     "range": "{{from}}–{{to}} of {{total}}",
-     "updated": "Workspace updated",
-     "managedBy": "managed by {{email}}"
+@@ -4663,5 +4663,28 @@
+     "gone": "This invitation is no longer valid. Ask the person who sent it for a new one.",
+     "missing": "This link is incomplete. Open the link from the invitation again.",
+     "accountExists": "An account already uses this address. Sign in to accept the invitation."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1673,13 +1676,13 @@ index ddcc378..6192f2c 100644
    }
  }
 diff --git a/frontend/src/locales/es.json b/frontend/src/locales/es.json
-index 7e3d200..b91e5bc 100644
+index 681c346..59637bd 100644
 --- a/frontend/src/locales/es.json
 +++ b/frontend/src/locales/es.json
-@@ -4551,5 +4551,28 @@
-     "range": "{{from}}–{{to}} de {{total}}",
-     "updated": "Espacio de trabajo actualizado",
-     "managedBy": "gestionado por {{email}}"
+@@ -4678,5 +4678,28 @@
+     "gone": "Esta invitación ya no es válida. Pide una nueva a quien la envió.",
+     "missing": "Este enlace está incompleto. Vuelve a abrir el enlace de la invitación.",
+     "accountExists": "Ya existe una cuenta con esta dirección. Inicia sesión para aceptar la invitación."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1706,13 +1709,13 @@ index 7e3d200..b91e5bc 100644
    }
  }
 diff --git a/frontend/src/locales/fr.json b/frontend/src/locales/fr.json
-index b8e7458..caa3fbc 100644
+index e5ae0fa..602e193 100644
 --- a/frontend/src/locales/fr.json
 +++ b/frontend/src/locales/fr.json
-@@ -4551,5 +4551,28 @@
-     "range": "{{from}}–{{to}} sur {{total}}",
-     "updated": "Espace de travail mis à jour",
-     "managedBy": "géré par {{email}}"
+@@ -4678,5 +4678,28 @@
+     "gone": "Cette invitation n'est plus valable. Demandez-en une nouvelle à la personne qui l'a envoyée.",
+     "missing": "Ce lien est incomplet. Rouvrez le lien de l'invitation.",
+     "accountExists": "Un compte utilise déjà cette adresse. Connectez-vous pour accepter l'invitation."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1739,13 +1742,13 @@ index b8e7458..caa3fbc 100644
    }
  }
 diff --git a/frontend/src/locales/he.json b/frontend/src/locales/he.json
-index 2e77667..8959926 100644
+index 6ecd3c3..cea8239 100644
 --- a/frontend/src/locales/he.json
 +++ b/frontend/src/locales/he.json
-@@ -4576,5 +4576,28 @@
-     "range": "{{from}}–{{to}} מתוך {{total}}",
-     "updated": "סביבת העבודה עודכנה",
-     "managedBy": "בניהול {{email}}"
+@@ -4703,5 +4703,28 @@
+     "gone": "ההזמנה הזו כבר לא בתוקף. בקשו הזמנה חדשה ממי ששלח אותה.",
+     "missing": "הקישור חסר. פתחו שוב את הקישור מההזמנה.",
+     "accountExists": "כבר קיים חשבון עם הכתובת הזו. התחברו כדי לאשר את ההזמנה."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1772,13 +1775,13 @@ index 2e77667..8959926 100644
    }
  }
 diff --git a/frontend/src/locales/hi.json b/frontend/src/locales/hi.json
-index 519bbe4..cf38453 100644
+index 91bb39c..48d3c91 100644
 --- a/frontend/src/locales/hi.json
 +++ b/frontend/src/locales/hi.json
-@@ -4536,5 +4536,28 @@
-     "range": "{{total}} में से {{from}}–{{to}}",
-     "updated": "वर्कस्पेस अपडेट किया गया",
-     "managedBy": "{{email}} द्वारा प्रबंधित"
+@@ -4663,5 +4663,28 @@
+     "gone": "यह निमंत्रण अब मान्य नहीं है। भेजने वाले से नया माँगें।",
+     "missing": "यह लिंक अधूरा है। निमंत्रण वाला लिंक फिर से खोलें।",
+     "accountExists": "इस पते से पहले से एक खाता है। निमंत्रण स्वीकार करने के लिए साइन इन करें।"
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1805,13 +1808,13 @@ index 519bbe4..cf38453 100644
    }
  }
 diff --git a/frontend/src/locales/hu.json b/frontend/src/locales/hu.json
-index c030663..4035138 100644
+index f154cdd..64c6e79 100644
 --- a/frontend/src/locales/hu.json
 +++ b/frontend/src/locales/hu.json
-@@ -4536,5 +4536,28 @@
-     "range": "{{from}}–{{to}} / {{total}}",
-     "updated": "Munkaterület frissítve",
-     "managedBy": "kezeli: {{email}}"
+@@ -4663,5 +4663,28 @@
+     "gone": "Ez a meghívó már nem érvényes. Kérj újat attól, aki küldte.",
+     "missing": "Ez a link hiányos. Nyisd meg újra a meghívóban lévő linket.",
+     "accountExists": "Ehhez a címhez már tartozik fiók. Jelentkezz be a meghívó elfogadásához."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1838,13 +1841,13 @@ index c030663..4035138 100644
    }
  }
 diff --git a/frontend/src/locales/it.json b/frontend/src/locales/it.json
-index 8c93623..995c40a 100644
+index 1e139f9..d1d4589 100644
 --- a/frontend/src/locales/it.json
 +++ b/frontend/src/locales/it.json
-@@ -4551,5 +4551,28 @@
-     "range": "{{from}}–{{to}} di {{total}}",
-     "updated": "Spazio di lavoro aggiornato",
-     "managedBy": "gestito da {{email}}"
+@@ -4678,5 +4678,28 @@
+     "gone": "Questo invito non è più valido. Chiedine uno nuovo a chi lo ha inviato.",
+     "missing": "Questo link è incompleto. Riapri il link dell'invito.",
+     "accountExists": "Esiste già un account con questo indirizzo. Accedi per accettare l'invito."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1871,13 +1874,13 @@ index 8c93623..995c40a 100644
    }
  }
 diff --git a/frontend/src/locales/ja.json b/frontend/src/locales/ja.json
-index 5ec4c5a..9b614e9 100644
+index 85627a2..f5fd4d0 100644
 --- a/frontend/src/locales/ja.json
 +++ b/frontend/src/locales/ja.json
-@@ -4536,5 +4536,28 @@
-     "range": "{{total}}件中 {{from}}–{{to}}件",
-     "updated": "ワークスペースを更新しました",
-     "managedBy": "管理者: {{email}}"
+@@ -4663,5 +4663,28 @@
+     "gone": "この招待は無効になっています。送信者に新しい招待を依頼してください。",
+     "missing": "このリンクは不完全です。招待のリンクをもう一度開いてください。",
+     "accountExists": "このアドレスのアカウントは既に存在します。サインインして招待を承諾してください。"
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1904,13 +1907,13 @@ index 5ec4c5a..9b614e9 100644
    }
  }
 diff --git a/frontend/src/locales/nl.json b/frontend/src/locales/nl.json
-index aee35bc..ee82e29 100644
+index fd96007..8a21e84 100644
 --- a/frontend/src/locales/nl.json
 +++ b/frontend/src/locales/nl.json
-@@ -4538,5 +4538,28 @@
-     "range": "{{from}}–{{to}} van {{total}}",
-     "updated": "Werkruimte bijgewerkt",
-     "managedBy": "beheerd door {{email}}"
+@@ -4665,5 +4665,28 @@
+     "gone": "Deze uitnodiging is niet meer geldig. Vraag de afzender om een nieuwe.",
+     "missing": "Deze link is onvolledig. Open de link uit de uitnodiging opnieuw.",
+     "accountExists": "Er bestaat al een account met dit adres. Log in om de uitnodiging te accepteren."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1937,13 +1940,13 @@ index aee35bc..ee82e29 100644
    }
  }
 diff --git a/frontend/src/locales/pl.json b/frontend/src/locales/pl.json
-index 0ff8d40..6b4788e 100644
+index ad92dc5..44b353b 100644
 --- a/frontend/src/locales/pl.json
 +++ b/frontend/src/locales/pl.json
-@@ -4698,5 +4698,28 @@
-     "range": "{{from}}–{{to}} z {{total}}",
-     "updated": "Przestrzeń robocza zaktualizowana",
-     "managedBy": "zarządza: {{email}}"
+@@ -4825,5 +4825,28 @@
+     "gone": "To zaproszenie jest już nieważne. Poproś nadawcę o nowe.",
+     "missing": "Ten link jest niekompletny. Otwórz ponownie link z zaproszenia.",
+     "accountExists": "Konto z tym adresem już istnieje. Zaloguj się, aby zaakceptować zaproszenie."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -1970,13 +1973,13 @@ index 0ff8d40..6b4788e 100644
    }
  }
 diff --git a/frontend/src/locales/pt-BR.json b/frontend/src/locales/pt-BR.json
-index 5fa802f..b764d5c 100644
+index 8e5cf79..0591906 100644
 --- a/frontend/src/locales/pt-BR.json
 +++ b/frontend/src/locales/pt-BR.json
-@@ -4551,5 +4551,28 @@
-     "range": "{{from}}–{{to}} de {{total}}",
-     "updated": "Espaço de trabalho atualizado",
-     "managedBy": "gerido por {{email}}"
+@@ -4678,5 +4678,28 @@
+     "gone": "Este convite não é mais válido. Peça um novo a quem enviou.",
+     "missing": "Este link está incompleto. Abra de novo o link do convite.",
+     "accountExists": "Já existe uma conta com este endereço. Entre para aceitar o convite."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (conexões bancárias)",
@@ -2003,13 +2006,13 @@ index 5fa802f..b764d5c 100644
    }
  }
 diff --git a/frontend/src/locales/pt-PT.json b/frontend/src/locales/pt-PT.json
-index bc297f5..9c3738f 100644
+index b169744..fecd6dd 100644
 --- a/frontend/src/locales/pt-PT.json
 +++ b/frontend/src/locales/pt-PT.json
-@@ -4550,5 +4550,28 @@
-     "range": "{{from}}–{{to}} de {{total}}",
-     "updated": "Espaço de trabalho atualizado",
-     "managedBy": "gerido por {{email}}"
+@@ -4677,5 +4677,28 @@
+     "gone": "Este convite já não é válido. Peça um novo a quem o enviou.",
+     "missing": "Esta ligação está incompleta. Abra novamente a ligação do convite.",
+     "accountExists": "Já existe uma conta com este endereço. Inicie sessão para aceitar o convite."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (conexões bancárias)",
@@ -2036,13 +2039,13 @@ index bc297f5..9c3738f 100644
    }
  }
 diff --git a/frontend/src/locales/ru.json b/frontend/src/locales/ru.json
-index cbe4db7..e92c600 100644
+index 0b00a0d..35d9c4b 100644
 --- a/frontend/src/locales/ru.json
 +++ b/frontend/src/locales/ru.json
-@@ -4609,5 +4609,28 @@
-     "range": "{{from}}–{{to}} из {{total}}",
-     "updated": "Рабочее пространство обновлено",
-     "managedBy": "управляет {{email}}"
+@@ -4736,5 +4736,28 @@
+     "gone": "Это приглашение больше не действует. Попросите отправителя прислать новое.",
+     "missing": "Ссылка неполная. Откройте ссылку из приглашения ещё раз.",
+     "accountExists": "Аккаунт с этим адресом уже существует. Войдите, чтобы принять приглашение."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -2069,13 +2072,13 @@ index cbe4db7..e92c600 100644
    }
  }
 diff --git a/frontend/src/locales/sk.json b/frontend/src/locales/sk.json
-index daedf4c..bd000a7 100644
+index 4989f8e..1a91616 100644
 --- a/frontend/src/locales/sk.json
 +++ b/frontend/src/locales/sk.json
-@@ -4732,5 +4732,28 @@
-     "range": "{{from}}–{{to}} z {{total}}",
-     "updated": "Pracovný priestor aktualizovaný",
-     "managedBy": "spravuje {{email}}"
+@@ -4859,5 +4859,28 @@
+     "gone": "Táto pozvánka už neplatí. Požiadajte odosielateľa o novú.",
+     "missing": "Tento odkaz je neúplný. Otvorte odkaz z pozvánky znova.",
+     "accountExists": "Účet s touto adresou už existuje. Prihláste sa a pozvánku prijmite."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -2102,13 +2105,13 @@ index daedf4c..bd000a7 100644
    }
  }
 diff --git a/frontend/src/locales/uk.json b/frontend/src/locales/uk.json
-index 370c01d..cd355ba 100644
+index 79b34d7..0fcc3ab 100644
 --- a/frontend/src/locales/uk.json
 +++ b/frontend/src/locales/uk.json
-@@ -4609,5 +4609,28 @@
-     "range": "{{from}}–{{to}} із {{total}}",
-     "updated": "Робочий простір оновлено",
-     "managedBy": "керує {{email}}"
+@@ -4736,5 +4736,28 @@
+     "gone": "Це запрошення більше не дійсне. Попросіть відправника надіслати нове.",
+     "missing": "Посилання неповне. Відкрийте посилання із запрошення ще раз.",
+     "accountExists": "Обліковий запис із цією адресою вже існує. Увійдіть, щоб прийняти запрошення."
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -2135,13 +2138,13 @@ index 370c01d..cd355ba 100644
    }
  }
 diff --git a/frontend/src/locales/zh-CN.json b/frontend/src/locales/zh-CN.json
-index 8438e78..88da681 100644
+index aa6011e..8226f59 100644
 --- a/frontend/src/locales/zh-CN.json
 +++ b/frontend/src/locales/zh-CN.json
-@@ -4536,5 +4536,28 @@
-     "range": "第 {{from}}–{{to}} 条，共 {{total}} 条",
-     "updated": "工作区已更新",
-     "managedBy": "由 {{email}} 管理"
+@@ -4663,5 +4663,28 @@
+     "gone": "此邀请已失效。请向发送者索取新的邀请。",
+     "missing": "此链接不完整。请重新打开邀请中的链接。",
+     "accountExists": "该地址已有账户。请登录后接受邀请。"
 +  },
 +  "workspacePluggy": {
 +    "title": "Pluggy (bank connections)",
@@ -2168,10 +2171,10 @@ index 8438e78..88da681 100644
    }
  }
 diff --git a/frontend/src/pages/workspace-settings.tsx b/frontend/src/pages/workspace-settings.tsx
-index 87fec20..c4cdc91 100644
+index c73ab04..c012771 100644
 --- a/frontend/src/pages/workspace-settings.tsx
 +++ b/frontend/src/pages/workspace-settings.tsx
-@@ -20,6 +20,7 @@ import { Skeleton } from '@/components/ui/skeleton'
+@@ -19,6 +19,7 @@ import { Skeleton } from '@/components/ui/skeleton'
  import { IconPicker } from '@/components/icon-picker'
  import { PluginsSection } from '@/components/plugins-section'
  import { DocumentAiSettingsSection } from '@/components/document-ai-settings-section'
@@ -2179,7 +2182,7 @@ index 87fec20..c4cdc91 100644
  import { useFeatureFlags } from '@/hooks/use-feature-flags'
  import { CategoryIcon } from '@/components/category-icon'
  import {
-@@ -623,6 +624,8 @@ export default function WorkspaceSettingsPage() {
+@@ -704,6 +705,8 @@ export default function WorkspaceSettingsPage() {
            workspace kinds. */}
        {current.kind === 'business' && <AccountantExportSection />}
  
@@ -2188,55 +2191,6 @@ index 87fec20..c4cdc91 100644
        {pluginsEnabled && <PluginsSection />}
  
        {documentAiEnabled && canManage && <DocumentAiSettingsSection />}
--- 
-2.43.0
-
-
-From 5573df03c07d33b43679c08dc7764d7af4d27499 Mon Sep 17 00:00:00 2001
-From: Edgard <edgardbsc@users.noreply.github.com>
-Date: Tue, 1 Dec 2026 02:58:06 -0300
-Subject: [PATCH 2/2] fix: reconnect OAuth and trade sync follow the
- connection's pinned Pluggy profile
-
-Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
-Claude-Session: https://claude.ai/code/session_01MhXfvKnQFy1Byz5YWq1JLG
----
- backend/app/services/connection_service.py | 14 +++++++++++---
- 1 file changed, 11 insertions(+), 3 deletions(-)
-
-diff --git a/backend/app/services/connection_service.py b/backend/app/services/connection_service.py
-index 4f27332..b12357c 100644
---- a/backend/app/services/connection_service.py
-+++ b/backend/app/services/connection_service.py
-@@ -1205,7 +1205,7 @@ async def _sync_holdings(
-                 connection.provider,
-                 settings=await workspace_credentials.settings_for_connection(session, connection),
-             )
--        except ValueError:
-+        except (ValueError, ProviderNotConfiguredError):
-             logger.exception("Provider %s is not configured; skipping trades", source)
-         else:
-             await _import_holding_trades(
-@@ -2007,9 +2007,17 @@ async def get_oauth_url(
-     reconnect_connection_id: Optional[uuid.UUID] = None,
-     session: AsyncSession | None = None,
- ) -> str:
--    settings, _ = await workspace_credentials.settings_for_new_connection(
--        session, workspace_id, provider_name
-+    reconnect_target = (
-+        await get_connection(session, reconnect_connection_id, workspace_id)
-+        if reconnect_connection_id and session is not None
-+        else None
-     )
-+    if reconnect_target is not None:
-+        settings = await workspace_credentials.settings_for_connection(session, reconnect_target)
-+    else:
-+        settings, _ = await workspace_credentials.settings_for_new_connection(
-+            session, workspace_id, provider_name
-+        )
-     provider = get_provider(provider_name, settings=settings)
-     state = await oauth_state.store_state(
-         {
 -- 
 2.43.0
 
