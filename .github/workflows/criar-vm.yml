@@ -36,12 +36,36 @@ jobs:
 
       - name: Configurar credenciais (dos Secrets)
         env:
-          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
-          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
-          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
-          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
-          OCI_REGION: ${{ secrets.OCI_REGION }}
-          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+          OCI_USER_OCID: ${{ ocid1.user.oc1..aaaaaaaaxz24qcqmzogvvfkjgafcty4dzwhoheyds2xzyrpsdxre7hzdzqva }}
+          OCI_TENANCY_OCID: ${{ ocid1.tenancy.oc1..aaaaaaaaxurils2fhivxx5gozjdcds5oexhy4mkkmoj6hrv55ao5v2zgpgaa }}
+          OCI_FINGERPRINT: ${{ fb:09:bf:4c:ce:a4:d4:ed:4a:e0:fb:c2:0f:05:91:56 }}
+          OCI_PRIVATE_KEY: ${{ MIIEpQIBAAKCAQEAt/XRjq9NMim7wDho4vY5/73ny7SpDLJJRqlDm2jAmzVFpPmy
+78HpSnoapJ1F2K0GeMpyzU8H7Qpkfm5kE68UTc0s4OMEpVM6JQKuUT6hGT+4RBcW
+hH6i5xBJyIakmBau4SR3hKZErWg5T1+sc1mJLxiGOmRegh28TNXdjR7GDqSl0tOC
+q5zQrRcGuFg+DbMzxnk8GiMChAU0A3f9dn4+R2r1aeZFaBqvIMJKuFWcufLeAfYy
+T2Onfyp6D/MQ9SOKpg6XO3aIRfVljr5i8sN04+SdhDs1uaHD9WDi2diONM4HEp/4
+O7dm7699EF9zmJtdNnNwNia5dE4QfI0RGQXlnQIDAQABAoIBABh9SIbyrlept51Y
+xRnFxqXVjaiQJdsTVu7ptJ7ZPJ7M4jcaqKgDS//GropQh45XRl/JL6xGQ5taQVOV
+dYwrSAwtbraHckRiBoEL0NHvAPpAAdNKsYw04ZHaGMBxsDKw/lnphWGq0sS09cAr
+z+TRPBKBdMkMOIqg08L0y5gwSxSCuzJt2zcO781cctwzhDLeXTXIkovYnjTzl6Vy
+5O5yRliG1GJpQuHnIYPOqdC7TC5C9loniNEseAD39VsNL4uFOllgUu1/wjuh6LHX
+ofy+AbnfUdkyZc6lVGVSk8QSyTgUlyVQKbShIe8/oqMEqkpGYKzg42F+gSWgrXNo
+IAu/FY8CgYEA/hzAQ4A+SfrsW19oKENqdv7fyNusYoG0SpmfPTHaFFRCAJ1TVTko
+UJXETaK+dgwOgYYZUPVp+x44Wh9RVFbXaGTmWGCY4qdlAMTgYsyjoQHVhZvc7rav
+ZW7knU7UttVp1KAt4EQnbWOgyKYxvJnc70Sw/LNZJujyIjPRkrQ6wV8CgYEAuVOo
+ibeI3yfDwhVlCIBWu0dkn6vRki/GEvnjerOM6nkLnb8/heoFPTJjAwO/LVLaLRAL
+6to1f3E3qEfDel8KkkvgeqkUnRV4kpIEvOYzl0PBBVGRs0UcRPLgxITZ/XabZgyH
+kmfGAeYI3nGQZlk7UDK1KoKHEpPBmc3bmJI2ToMCgYEA4X5J7pxiqeuMyhiDqRcJ
+5saNdwPYmSFYB8sCz57pUpjiaQEy7bFm4PvF0s7UDJTuWmnRFVJx1XEfuHmKBjl5
+tR20ekBd6uN4cZJDO+k0Wq/x9jo1d2+NfYlGPYGyqPwAiboKe7R++EcsamFwSViQ
+AZMHK3dLaYfVNhydoH1mlikCgYEAlpE2Y7UeWZdX/w4cyJxkWsF1KhiRKsDvnykw
+vNa1jSYM3vurY2QvH3oZYTChGPSwV14rIIJqZoEYY/ryATDISPWmimFmYv03uXUy
+rjok/idI4cZUpp5mikn9fQwmgzviozVYzATNpWs8F2WSmOS0QMMB12i2zswGxauv
+VrSrtHsCgYEAzoyjqbHK9/5YMynEnso2OJvhJn9C3QlvLMQuSxr08QiVBDtFvrmN
+n/eUBh2H2ejniCQclh4ooMeiPW6DP+El/c7sG9+m6A1+zHGULz1fJ2QITJYNXmSK
+UY/ApCrCTHRnTU8mvJQAdx6v/X5M7LTbi3qjUCbNPTAO8YW5x8STsBs= }}
+          OCI_REGION: ${{ sa-saopaulo-1 }}
+          SSH_PUBLIC_KEY: ${{  AAAAB3NzaC1yc2EAAAADAQABAAACAQCjOic7pLUhbyFmxwLsxrzEK8uC6aWcEXglbOHnUjaeiufx5QDl6An7qg2n/r2DYsl1/COSqclQHRmgU+wXf98KxU108IrfrRJtyV3Gnlx1SvaNoXcW2/ongcNUcvKtHWQUOrHflP/KYFdFnx4A/vCC+gqDytEKE3EtMuPpjiK9rebUqybBQZGvADvOplzFBmWgKVvcdJX62PhSMjiyLiR5o8qdVszoBmMwPbUbXSAzLx/folp6w9s5ATRM1V8W4KHYQ9cYiqntjKisyCe7f2B4mH8fPsXF+WSMgc/oaaDcSaVsxyFUqxmdOdBRAV2xi/EqG3WTiFiOr9IUTyW0HWM1HJItfsi3foSW8dlRpQ5OnEjFE08EwbVC0UF446egZ08mwFNxxvkLHJ0rqW0dpStRqHF9Gjj+GgZi1AZsLTttwQ+UY0K9jV0+J8lbcSWt/8t40yUxPr3kYD0yYV92FbNBGsFyhax500IfsiIbXe0SL3jYnta3gJGPjnXI40kJNRMJLNTA5d2ZT5uwOoqnjhbt7SwunQaIcdpAjoCiHvgYvnWb0RwCSWpablvpI2n5ZlNedJDChsTF9BIu3sMXuFSE4LCqPKGB9/6ZRoTe1IK8sL/wC7wKH2tnNpgg1IMWVpvBfaQeaQoyVtls11CyvRTNWltR1a8iuSF/XgphYQj2OQ== securo }}
         run: |
           mkdir -p ~/.oci ssh
           printf '%s\n' "$SSH_PUBLIC_KEY" > ssh/securo.pub
