@@ -240,9 +240,9 @@ else
 fi
 EOF
 chmod 700 "$HOME/bin/backup-securo.sh" "$HOME/bin/atualizar-securo.sh"
-( crontab -l 2>/dev/null | grep -v -e duckdns.sh -e backup-securo.sh ; \
-  echo "*/5 * * * * $HOME/bin/duckdns.sh"; \
-  echo "30 3 * * * $HOME/bin/backup-securo.sh >/dev/null 2>&1" ) | crontab -
+{ { crontab -l 2>/dev/null || true; } | { grep -v -e duckdns.sh -e backup-securo.sh || true; }
+  echo "*/5 * * * * $HOME/bin/duckdns.sh"
+  echo "30 3 * * * $HOME/bin/backup-securo.sh >/dev/null 2>&1"; } | crontab -
 c_ok "Backup diario (03:30) e DuckDNS agendados"
 
 # 8. Teste -----------------------------------------------------------------------
