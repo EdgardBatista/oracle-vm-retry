@@ -1,0 +1,80 @@
+name: Criar VM Oracle (Always Free)
+
+# Tenta criar a VM "securo" (Ampere A1) na Oracle Cloud a cada ~10 minutos.
+# Quando conseguir: abre uma issue (o GitHub manda e-mail) e se desliga.
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  issues: write
+  actions: write
+
+concurrency:
+  group: criar-vm
+  cancel-in-progress: false
+
+jobs:
+  tentar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OCI_CLI_SUPPRESS_FILE_PERMISSIONS_WARNING: "True"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Instalar OCI CLI
+        run: pip install -q -r requirements.txt
+
+      - name: Configurar credenciais (dos Secrets)
+        env:
+          OCI_USER_OCID: ${{ secrets.OCI_USER_OCID }}
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+          OCI_FINGERPRINT: ${{ secrets.OCI_FINGERPRINT }}
+          OCI_PRIVATE_KEY: ${{ secrets.OCI_PRIVATE_KEY }}
+          OCI_REGION: ${{ secrets.OCI_REGION }}
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          mkdir -p ~/.oci ssh
+          printf '%s\n' "$SSH_PUBLIC_KEY" > ssh/securo.pub
+          printf '%s\n' "$OCI_PRIVATE_KEY" > ~/.oci/key.pem
+          chmod 600 ~/.oci/key.pem
+          cat > ~/.oci/config <<EOF
+          [DEFAULT]
+          user=${OCI_USER_OCID}
+          fingerprint=${OCI_FINGERPRINT}
+          tenancy=${OCI_TENANCY_OCID}
+          region=${OCI_REGION:-sa-saopaulo-1}
+          key_file=~/.oci/key.pem
+          EOF
+          chmod 600 ~/.oci/config
+
+      - name: Tentar criar a VM
+        id: tentar
+        env:
+          OCI_TENANCY_OCID: ${{ secrets.OCI_TENANCY_OCID }}
+        run: bash tentar.sh
+
+      - name: Avisar por issue e desligar o agendamento
+        if: steps.tentar.outputs.criada == 'sim'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IP: ${{ steps.tentar.outputs.ip }}
+          FORMA: ${{ steps.tentar.outputs.forma }}
+        run: |
+          gh issue create --repo "$GITHUB_REPOSITORY" \
+            --title "VM criada na Oracle! IP $IP" \
+            --body "A VM **securo** foi criada ($FORMA). IP publico: \`$IP\`. Chame o Claude para instalar o Securo. O agendamento foi desligado."
+          gh workflow disable criar-vm.yml --repo "$GITHUB_REPOSITORY"
+
+      - name: Apagar credenciais do runner
+        if: always()
+        run: rm -rf ~/.oci
