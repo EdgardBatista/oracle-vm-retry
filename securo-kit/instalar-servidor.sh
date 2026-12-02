@@ -117,6 +117,8 @@ cat > "$HOME/bin/build-securo-custom.sh" <<'EOF'
 set -euo pipefail
 DIR="$HOME/securo"; CUSTOM="$HOME/securo-custom"
 cd "$DIR"
+git am --abort >/dev/null 2>&1 || true
+rm -rf .git/rebase-apply
 git fetch -q origin main
 PREV=$(git rev-parse HEAD)
 git checkout -q -f -B custom-next origin/main
